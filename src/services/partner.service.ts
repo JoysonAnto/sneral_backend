@@ -1819,44 +1819,46 @@ export class PartnerService {
         });
         if (!partner) throw new NotFoundError('Service partner not found');
 
-        const wallet = await prisma.wallet.findUnique({
-            where: { user_id: userId }
-        });
-        if (!wallet) throw new NotFoundError('Wallet not found');
-
         const minThreshold = partner.minimum_payout_threshold || 500;
-        if (wallet.balance < minThreshold) {
-            throw new BadRequestError(`Minimum balance of ₹${minThreshold} required for instant payout. Current balance: ₹${wallet.balance}`);
-        }
-
-        const transferAmount = amount && amount > 0 ? Number(amount) : wallet.balance;
-        if (transferAmount > wallet.balance) {
-            throw new BadRequestError(`Requested amount ₹${transferAmount} exceeds current balance ₹${wallet.balance}`);
-        }
 
         let selectedMethod = payoutMethodId
             ? partner.payout_methods.find(m => m.id === payoutMethodId)
             : partner.payout_methods.find(m => m.is_default) || partner.payout_methods[0];
 
-        // Deduct from wallet, record transaction, and create withdrawal request for admin ledger
-        const { updatedWallet, withdrawalReq } = await prisma.$transaction(async (tx) => {
+        // Validate available balance and deduct inside transaction to prevent double-withdrawal races
+        const { updatedWallet, withdrawalReq, transferAmount } = await prisma.$transaction(async (tx) => {
+            const wallet = await tx.wallet.findUnique({
+                where: { user_id: userId }
+            });
+            if (!wallet) throw new NotFoundError('Wallet not found');
+
+            const availableBalance = wallet.balance - wallet.locked_balance - ((wallet as any).on_hold_balance || 0);
+            if (availableBalance < minThreshold) {
+                throw new BadRequestError(`Minimum available balance of ₹${minThreshold} required for instant payout. Available balance: ₹${availableBalance}`);
+            }
+
+            const requestedAmount = amount && amount > 0 ? Number(amount) : availableBalance;
+            if (requestedAmount > availableBalance) {
+                throw new BadRequestError(`Requested amount ₹${requestedAmount} exceeds available balance ₹${availableBalance}`);
+            }
+
             const w = await tx.wallet.update({
                 where: { user_id: userId },
                 data: {
-                    balance: { decrement: transferAmount },
-                    pending_payout: { increment: transferAmount }
+                    balance: { decrement: requestedAmount },
+                    pending_payout: { increment: requestedAmount }
                 }
             });
 
             const txRecord = await tx.transaction.create({
                 data: {
                     user_id: userId,
-                    amount: transferAmount,
+                    amount: requestedAmount,
                     type: 'PAYOUT',
                     category: 'DEBIT',
                     status: 'COMPLETED',
                     balance_before: wallet.balance,
-                    balance_after: wallet.balance - transferAmount,
+                    balance_after: wallet.balance - requestedAmount,
                     description: `Instant Payout to ${selectedMethod ? (selectedMethod.type === 'UPI' ? selectedMethod.upi_id : selectedMethod.account_number) : 'Primary Bank Account'}`
                 }
             });
@@ -1865,7 +1867,7 @@ export class PartnerService {
             const withdrawalReq = await tx.withdrawalRequest.create({
                 data: {
                     user_id: userId,
-                    amount: transferAmount,
+                    amount: requestedAmount,
                     bank_account: selectedMethod ? {
                         type: selectedMethod.type,
                         account_number: selectedMethod.account_number,
@@ -1880,7 +1882,7 @@ export class PartnerService {
                 }
             });
 
-            return { updatedWallet: w, withdrawalReq };
+            return { updatedWallet: w, withdrawalReq, transferAmount: requestedAmount };
         });
 
         return {

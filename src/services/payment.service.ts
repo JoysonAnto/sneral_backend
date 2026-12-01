@@ -501,15 +501,16 @@ export class PaymentService {
             throw new BadRequestError('Refund amount exceeds paid amount');
         }
 
-        // Process refund via wallet (simplest approach)
+        // Process refund via wallet
         const { WalletService } = await import('./wallet.service');
         const walletService = new WalletService();
 
-        // Credit to customer wallet
-        await walletService.creditPartnerEarnings(
+        // Credit refund to customer wallet
+        await walletService.creditCustomerRefund(
             booking.customer_id,
             bookingId,
-            amount
+            amount,
+            _reason || `Refund for booking #${booking.booking_number}`
         );
 
         // Create refund payment record

@@ -142,28 +142,28 @@ export class WalletService {
             throw new BadRequestError('Only partners can withdraw funds');
         }
 
-        const wallet = await prisma.wallet.findUnique({
-            where: { user_id: userId },
-        });
-
-        if (!wallet) {
-            throw new NotFoundError('Wallet not found');
-        }
-
-        // Calculate available balance (Total - Locked - OnHold)
-        // @ts-ignore
-        const availableBalance = wallet.balance - wallet.locked_balance - (wallet.on_hold_balance || 0);
-
-        if (data.amount > availableBalance) {
-            throw new BadRequestError(`Insufficient available balance. Available: ₹${availableBalance}`);
-        }
-
         if (data.amount < 100) {
             throw new BadRequestError('Minimum withdrawal amount is ₹100');
         }
 
-        // Create withdrawal request (in production, this would go through approval)
+        // Create withdrawal request inside transaction so availableBalance check is atomic
         const result = await prisma.$transaction(async (tx) => {
+            const wallet = await tx.wallet.findUnique({
+                where: { user_id: userId },
+            });
+
+            if (!wallet) {
+                throw new NotFoundError('Wallet not found');
+            }
+
+            // Calculate available balance (Total - Locked - OnHold)
+            // @ts-ignore
+            const availableBalance = wallet.balance - wallet.locked_balance - (wallet.on_hold_balance || 0);
+
+            if (data.amount > availableBalance) {
+                throw new BadRequestError(`Insufficient available balance. Available: ₹${availableBalance}`);
+            }
+
             const updatedWallet = await tx.wallet.update({
                 where: { user_id: userId },
                 data: {
@@ -443,15 +443,17 @@ export class WalletService {
 
     // Internal method to process booking payment (Customer pays)
     async processBookingPayment(userId: string, bookingId: string, amount: number) {
-        const wallet = await prisma.wallet.findUnique({
-            where: { user_id: userId },
-        });
-
-        if (!wallet || wallet.balance < amount) {
-            throw new BadRequestError('Insufficient wallet balance');
-        }
-
         const result = await prisma.$transaction(async (tx) => {
+            const wallet = await tx.wallet.findUnique({
+                where: { user_id: userId },
+            });
+
+            // @ts-ignore
+            const availableBalance = wallet ? wallet.balance - wallet.locked_balance - (wallet.on_hold_balance || 0) : 0;
+            if (!wallet || availableBalance < amount) {
+                throw new BadRequestError('Insufficient wallet balance');
+            }
+
             const updatedWallet = await tx.wallet.update({
                 where: { user_id: userId },
                 data: {
@@ -470,6 +472,44 @@ export class WalletService {
                     balance_before: wallet.balance,
                     balance_after: updatedWallet.balance,
                     booking_id: bookingId,
+                } as any,
+            });
+
+            return { wallet: updatedWallet, transaction };
+        });
+
+        return result.transaction;
+    }
+
+    /**
+     * Credit a booking cancellation/dispute refund directly to the customer's wallet
+     */
+    async creditCustomerRefund(userId: string, bookingId: string, amount: number, description?: string) {
+        if (amount <= 0) {
+            throw new BadRequestError('Refund amount must be positive');
+        }
+
+        const result = await prisma.$transaction(async (tx) => {
+            const wallet = await this.getOrCreateWallet(tx, userId);
+
+            const updatedWallet = await tx.wallet.update({
+                where: { user_id: userId },
+                data: {
+                    balance: { increment: amount },
+                },
+            });
+
+            const transaction = await tx.transaction.create({
+                data: {
+                    user_id: userId,
+                    type: 'REFUND',
+                    category: 'CREDIT',
+                    status: 'COMPLETED',
+                    amount,
+                    description: description || `Refund for booking #${bookingId}`,
+                    booking_id: bookingId,
+                    balance_before: wallet.balance,
+                    balance_after: updatedWallet.balance,
                 } as any,
             });
 
