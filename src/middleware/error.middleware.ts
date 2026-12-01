@@ -42,8 +42,9 @@ export const errorHandler = (
         // Log to Winston
         logger.error('API Error:', errorLog);
 
-        // Send to Sentry
-        if (process.env.SENTRY_DSN) {
+        // Send unexpected / 5xx server errors to Sentry (skip expected 4xx client/validation errors)
+        const shouldCaptureInSentry = !(err instanceof AppError) || err.statusCode >= 500;
+        if (process.env.SENTRY_DSN && shouldCaptureInSentry) {
             Sentry.withScope((scope) => {
                 scope.setContext('request', {
                     method: req.method,

@@ -153,8 +153,13 @@ export class PartnerRewardService {
      * Get partner daily rewards progress
      */
     async getPartnerDailyRewards(partnerUserId: string) {
-        const partner = await prisma.servicePartner.findUnique({
-            where: { user_id: partnerUserId }
+        const partner = await prisma.servicePartner.findFirst({
+            where: {
+                OR: [
+                    { user_id: partnerUserId },
+                    { id: partnerUserId },
+                ],
+            },
         });
 
         if (!partner) {

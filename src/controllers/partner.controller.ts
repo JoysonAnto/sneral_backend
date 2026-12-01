@@ -524,15 +524,8 @@ export class PartnerController {
 
     getTodayRewards = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
         try {
-            const partner = await prisma.servicePartner.findUnique({
-                where: { user_id: req.user!.userId }
-            });
-            if (!partner) {
-                res.status(404).json({ success: false, message: 'Partner profile not found' });
-                return;
-            }
             const { partnerRewardService } = await import('../services/partner-reward.service');
-            const data = await partnerRewardService.getPartnerDailyRewards(partner.id);
+            const data = await partnerRewardService.getPartnerDailyRewards(req.user!.userId);
             res.json(successResponse(data, 'Daily rewards progress fetched successfully'));
         } catch (error) {
             next(error);

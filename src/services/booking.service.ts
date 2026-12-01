@@ -451,6 +451,16 @@ export class BookingService {
                         },
                     },
                 },
+                assigned_partners: {
+                    include: {
+                        partner: {
+                            select: {
+                                id: true,
+                                user_id: true,
+                            },
+                        },
+                    },
+                },
                 payments: true,
                 reviews: true,
                 status_history: {
@@ -471,21 +481,35 @@ export class BookingService {
         }
 
         // Check permissions
-        const isSelf = booking.customer_id === userId || booking.partner?.user_id === userId;
+        const isAssignedPartner = (booking as any).assigned_partners?.some(
+            (ap: any) => ap.partner?.user_id === userId && ap.status !== 'CANCELLED'
+        );
+        const isSelf = booking.customer_id === userId || booking.partner?.user_id === userId || isAssignedPartner;
         const isAdmin = userRole === 'SUPER_ADMIN' || userRole === 'ADMIN';
         // Special case for partners viewing broadcasted jobs
         let isEligiblePartner = false;
         if (userRole === 'SERVICE_PARTNER' && !isSelf && !isAdmin) {
             const partner = await prisma.servicePartner.findUnique({
                 where: { user_id: userId },
-                select: { id: true, category_id: true }
+                select: {
+                    id: true,
+                    category_id: true,
+                    services: {
+                        select: {
+                            service_id: true,
+                        },
+                    },
+                }
             });
-            if (partner && booking.status === 'SEARCHING_PARTNER') {
-                // Check if any item in booking matches partner category
-                const hasMatchingCategory = booking.items.some(
-                    item => item.service.category_id === partner.category_id
+            if (partner && (booking.status === 'SEARCHING_PARTNER' || booking.status === 'PENDING')) {
+                const partnerServiceIds = new Set(partner.services.map(s => s.service_id));
+                // Check if any item in booking matches partner's category or mapped services
+                const hasMatchingOffering = booking.items.some(
+                    item =>
+                        (partner.category_id && item.service.category_id === partner.category_id) ||
+                        partnerServiceIds.has(item.service_id)
                 );
-                if (hasMatchingCategory) {
+                if (hasMatchingOffering) {
                     isEligiblePartner = true;
                 }
             }

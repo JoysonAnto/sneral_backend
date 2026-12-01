@@ -39,19 +39,19 @@ export const authenticateToken = async (
 };
 
 export const authorize = (...allowedRoles: UserRole[]) => {
-    return async (req: Request, _res: Response, next: NextFunction) => {
+    return (req: Request, _res: Response, next: NextFunction) => {
         if (!req.user || !allowedRoles.includes(req.user.role)) {
             console.log(`❌ [AUTH DEBUG] Access denied for role: ${req.user?.role}, required: ${allowedRoles.join('|')}`);
-            throw new ForbiddenError('Access denied - insufficient permissions');
+            return next(new ForbiddenError('Access denied - insufficient permissions'));
         }
         next();
     };
 };
 
 export const checkPermission = (permission: string) => {
-    return async (req: Request, _res: Response, next: NextFunction) => {
+    return (req: Request, _res: Response, next: NextFunction) => {
         if (!req.user) {
-            throw new UnauthorizedError('Authentication required');
+            return next(new UnauthorizedError('Authentication required'));
         }
 
         const userPermissions = req.user.permissions || [];
@@ -72,6 +72,6 @@ export const checkPermission = (permission: string) => {
         }
 
         console.log(`❌ [AUTH DEBUG] Permission denied! Required: ${permission}, User role: ${req.user.role}, Perms: ${userPermissions.join(',')}`);
-        throw new ForbiddenError(`Access denied - missing required permission: ${permission}`);
+        return next(new ForbiddenError(`Access denied - missing required permission: ${permission}`));
     };
 };
