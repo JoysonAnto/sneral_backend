@@ -264,14 +264,19 @@ export class PartnerMatchingService {
     async isBookingAvailable(bookingId: string): Promise<boolean> {
         const booking = await prisma.booking.findUnique({
             where: { id: bookingId },
-            select: { status: true, partner_id: true },
+            select: { status: true, partner_id: true, payment_status: true, advance_amount: true },
         });
 
         if (!booking) {
             return false;
         }
 
-        // Booking is available if it's in SEARCHING_PARTNER or PENDING status
+        // Block bookings awaiting upfront advance part-payment
+        if (booking.status === 'PENDING' && booking.payment_status === 'PENDING' && (booking.advance_amount || 0) > 0) {
+            return false;
+        }
+
+        // Booking is available if it's in SEARCHING_PARTNER or confirmed PENDING status
         // and no partner is assigned yet
         return (
             (booking.status === 'SEARCHING_PARTNER' || booking.status === 'PENDING') &&

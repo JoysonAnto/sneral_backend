@@ -59,18 +59,77 @@ router.post(
             .isFloat({ min: 10 })
             .withMessage('Amount must be at least ₹10'),
         body('method')
-            .notEmpty()
-            .isIn(['UPI', 'CARD', 'NET_BANKING'])
+            .optional()
+            .isIn(['UPI', 'CARD', 'NET_BANKING', 'CASHFREE'])
             .withMessage('Invalid payment method'),
     ]),
     walletController.addMoney
+);
+
+router.post(
+    '/topup/initiate',
+    validate([
+        body('amount')
+            .notEmpty()
+            .isFloat({ min: 10 })
+            .withMessage('Amount must be at least ₹10'),
+    ]),
+    walletController.initiateTopup
+);
+
+router.post(
+    '/topup/verify',
+    validate([
+        body('orderId')
+            .notEmpty()
+            .withMessage('Cashfree orderId is required'),
+    ]),
+    walletController.verifyTopup
+);
+
+// Customer RBI KYC endpoints for wallet top-up and withdrawal
+router.get('/kyc/status', walletController.getKycStatus);
+
+router.post(
+    '/kyc/verify-pan',
+    validate([
+        body('pan')
+            .notEmpty()
+            .matches(/^[A-Za-z]{5}[0-9]{4}[A-Za-z]{1}$/)
+            .withMessage('Valid 10-character PAN number is required'),
+        body('name').optional().isString().trim(),
+    ]),
+    walletController.verifyPan
+);
+
+router.post(
+    '/kyc/aadhaar/generate-otp',
+    validate([
+        body('aadhaarNumber')
+            .optional()
+            .matches(/^\d{12}$/)
+            .withMessage('Valid 12-digit Aadhaar number is required'),
+        body('aadhaar_number')
+            .optional()
+            .matches(/^\d{12}$/)
+            .withMessage('Valid 12-digit Aadhaar number is required'),
+    ]),
+    walletController.generateAadhaarOtp
+);
+
+router.post(
+    '/kyc/aadhaar/verify-otp',
+    validate([
+        body('otp').notEmpty().withMessage('OTP is required'),
+    ]),
+    walletController.verifyAadhaarOtp
 );
 
 /**
  * @swagger
  * /wallet/withdraw:
  *   post:
- *     summary: Withdraw from wallet (partners only)
+ *     summary: Withdraw added/earned balance from wallet to UPI or Bank
  *     tags: [Wallet & Payouts]
  *     security:
  *       - bearerAuth: []
@@ -80,16 +139,25 @@ router.post(
  */
 router.post(
     '/withdraw',
-    authorize('SERVICE_PARTNER', 'BUSINESS_PARTNER'),
+    authorize('CUSTOMER', 'SERVICE_PARTNER', 'BUSINESS_PARTNER'),
     validate([
         body('amount')
             .notEmpty()
-            .isFloat({ min: 100 })
-            .withMessage('Minimum withdrawal amount is ₹100'),
+            .isFloat({ min: 1 })
+            .withMessage('Withdrawal amount must be at least ₹1'),
         body('bankAccountId')
             .optional()
             .isUUID()
             .withMessage('Invalid bank account ID'),
+        body('payoutMethod')
+            .optional()
+            .isIn(['UPI', 'BANK'])
+            .withMessage('Payout method must be UPI or BANK'),
+        body('upiId').optional().isString().trim(),
+        body('accountHolderName').optional().isString().trim(),
+        body('accountNumber').optional().isString().trim(),
+        body('ifscCode').optional().isString().trim(),
+        body('bankName').optional().isString().trim(),
     ]),
     walletController.withdraw
 );

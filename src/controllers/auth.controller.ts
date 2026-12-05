@@ -33,12 +33,12 @@ export class AuthController {
             console.log(`🔌 [LOGIN DEBUG] Attempt from Origin: ${req.headers.origin}, Agent: ${req.headers['user-agent']}`);
             console.log(`🔌 [LOGIN DEBUG] ngrok skip header: ${req.headers['ngrok-skip-browser-warning']}`);
             
-            const { email, password, phoneNumber, phone, identifier } = req.body;
+            const { email, password, phoneNumber, phone, identifier, role } = req.body;
             const targetIdentifier = (identifier || email || phoneNumber || phone || '').toString().trim();
             if (!targetIdentifier) {
                 return res.status(400).json({ status: 'error', message: 'Email or phone number is required' });
             }
-            const result = await this.authService.login(targetIdentifier, password);
+            const result = await this.authService.login(targetIdentifier, password, role);
             return res.json(successResponse(result, result.message || 'Login successful'));
         } catch (error) {
             return next(error);

@@ -20,8 +20,65 @@ export class WalletController {
 
     addMoney = async (req: Request, res: Response, next: NextFunction) => {
         try {
-            const result = await this.walletService.addMoney(req.user!.userId, req.body);
+            await this.walletService.addMoney(req.user!.userId, req.body);
+            res.status(400).json({
+                success: false,
+                error: { code: 'BAD_REQUEST', message: 'Use Cashfree checkout via /wallet/topup/initiate to add money' },
+            });
+        } catch (error) {
+            next(error);
+        }
+    };
+
+    initiateTopup = async (req: Request, res: Response, next: NextFunction) => {
+        try {
+            const result = await this.walletService.initiateCashfreeTopup(req.user!.userId, req.body.amount);
             res.json(successResponse(result, result.message));
+        } catch (error) {
+            next(error);
+        }
+    };
+
+    verifyTopup = async (req: Request, res: Response, next: NextFunction) => {
+        try {
+            const result = await this.walletService.verifyCashfreeTopup(req.user!.userId, req.body.orderId);
+            res.json(successResponse(result, result.message));
+        } catch (error) {
+            next(error);
+        }
+    };
+
+    getKycStatus = async (req: Request, res: Response, next: NextFunction) => {
+        try {
+            const result = await this.walletService.getCustomerKycStatus(req.user!.userId);
+            res.json(successResponse(result, 'Wallet KYC status retrieved successfully'));
+        } catch (error) {
+            next(error);
+        }
+    };
+
+    verifyPan = async (req: Request, res: Response, next: NextFunction) => {
+        try {
+            const result = await this.walletService.verifyCustomerPan(req.user!.userId, req.body.pan, req.body.name);
+            res.json(successResponse(result, 'PAN verified successfully'));
+        } catch (error) {
+            next(error);
+        }
+    };
+
+    generateAadhaarOtp = async (req: Request, res: Response, next: NextFunction) => {
+        try {
+            const result = await this.walletService.generateCustomerAadhaarOtp(req.user!.userId, req.body.aadhaarNumber || req.body.aadhaar_number);
+            res.json(successResponse(result, result.message));
+        } catch (error) {
+            next(error);
+        }
+    };
+
+    verifyAadhaarOtp = async (req: Request, res: Response, next: NextFunction) => {
+        try {
+            const result = await this.walletService.verifyCustomerAadhaarOtp(req.user!.userId, req.body.refId || req.body.ref_id, req.body.otp);
+            res.json(successResponse(result, 'Aadhaar OTP verified successfully'));
         } catch (error) {
             next(error);
         }

@@ -52,7 +52,7 @@ jobs:
             docker cp /home/ubuntu/sneral_backend/dist/. snearal-backend:/app/dist/
             docker cp /home/ubuntu/sneral_backend/prisma/. snearal-backend:/app/prisma/
             docker exec snearal-backend npx prisma generate
-            docker exec snearal-backend npx prisma db push --skip-generate
+            docker exec snearal-backend npx prisma migrate deploy
             docker restart snearal-backend
           EOF
 

@@ -32,29 +32,76 @@ export class AddressService {
         return profile;
     }
 
-    private parseAddresses(addressField: string | null): AddressData[] {
-        if (!addressField) return [];
+    private deterministicLegacyId(userId: string, rawSeed: string, index: number): string {
+        const hash = crypto.createHash('sha256').update(`${userId}:${index}:${rawSeed}`).digest('hex');
+        return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+    }
+
+    private parseAddresses(addressField: string | null, userId: string): { addresses: AddressData[]; needsPersist: boolean } {
+        if (!addressField) return { addresses: [], needsPersist: false };
         try {
             const parsed = JSON.parse(addressField);
-            return Array.isArray(parsed) ? parsed : [];
+            const rawList = Array.isArray(parsed)
+                ? parsed
+                : (parsed && typeof parsed === 'object' ? [parsed] : null);
+
+            if (!rawList) {
+                return {
+                    addresses: [{
+                        id: this.deterministicLegacyId(userId, String(addressField), 0),
+                        type: 'Home',
+                        address_line1: String(addressField),
+                        city: 'Unknown',
+                        state: 'Unknown',
+                        postal_code: '000000',
+                        is_default: true,
+                        created_at: new Date().toISOString()
+                    }],
+                    needsPersist: true,
+                };
+            }
+
+            let needsPersist = !Array.isArray(parsed);
+            const normalized: AddressData[] = rawList.map((item: any, idx: number) => {
+                const hasId = typeof item?.id === 'string' && item.id.trim().length > 0;
+                if (!hasId || !item?.created_at) {
+                    needsPersist = true;
+                }
+                return {
+                    ...item,
+                    id: hasId ? item.id : this.deterministicLegacyId(userId, JSON.stringify(item || {}), idx),
+                    type: item?.type || 'Home',
+                    address_line1: item?.address_line1 || item?.address || '',
+                    city: item?.city || 'Unknown',
+                    state: item?.state || 'Unknown',
+                    postal_code: item?.postal_code || '000000',
+                    is_default: Boolean(item?.is_default),
+                    created_at: item?.created_at || new Date().toISOString(),
+                };
+            });
+
+            return { addresses: normalized, needsPersist };
         } catch (e) {
-            // If existing data is a plain string (old format), convert to first entry
-            return [{
-                id: crypto.randomUUID(),
-                type: 'Home',
-                address_line1: addressField,
-                city: 'Unknown',
-                state: 'Unknown',
-                postal_code: '000000',
-                is_default: true,
-                created_at: new Date().toISOString()
-            }];
+            // If existing data is a plain string (old format), deterministically assign a persistent ID
+            return {
+                addresses: [{
+                    id: this.deterministicLegacyId(userId, addressField, 0),
+                    type: 'Home',
+                    address_line1: addressField,
+                    city: 'Unknown',
+                    state: 'Unknown',
+                    postal_code: '000000',
+                    is_default: true,
+                    created_at: new Date().toISOString()
+                }],
+                needsPersist: true,
+            };
         }
     }
 
     async createAddress(userId: string, data: any) {
         const profile = await this.getProfile(userId);
-        let addresses = this.parseAddresses(profile.address);
+        let { addresses } = this.parseAddresses(profile.address, userId);
 
         if (data.is_default) {
             addresses = addresses.map(a => ({ ...a, is_default: false }));
@@ -87,25 +134,42 @@ export class AddressService {
 
     async getAddresses(userId: string) {
         const profile = await this.getProfile(userId);
-        return this.parseAddresses(profile.address).sort((a, b) => 
+        const { addresses, needsPersist } = this.parseAddresses(profile.address, userId);
+        if (needsPersist && addresses.length > 0) {
+            await prisma.profile.update({
+                where: { user_id: userId },
+                data: { address: JSON.stringify(addresses) }
+            });
+        }
+        return addresses.sort((a, b) => 
             a.is_default === b.is_default ? 0 : a.is_default ? -1 : 1
         );
     }
 
     async updateAddress(addressId: string, userId: string, data: any) {
+        const cleanId = typeof addressId === 'string' ? addressId.trim() : '';
+        if (!cleanId) throw new NotFoundError('Address not found');
+
         const profile = await this.getProfile(userId);
-        let addresses = this.parseAddresses(profile.address);
+        let { addresses } = this.parseAddresses(profile.address, userId);
         
-        const index = addresses.findIndex(a => a.id === addressId);
+        const index = addresses.findIndex(a => a.id === cleanId);
         if (index === -1) throw new NotFoundError('Address not found');
 
-        if (data.is_default) {
+        const { id: _ignoredId, created_at: _ignoredCreatedAt, ...rest } = data || {};
+        const sanitizedUpdates = Object.fromEntries(
+            Object.entries(rest).filter(([, v]) => v !== undefined)
+        );
+
+        if (sanitizedUpdates.is_default) {
             addresses = addresses.map(a => ({ ...a, is_default: false }));
         }
 
         addresses[index] = {
             ...addresses[index],
-            ...data
+            ...sanitizedUpdates,
+            id: addresses[index].id,
+            created_at: addresses[index].created_at,
         };
 
         await prisma.profile.update({
@@ -117,14 +181,17 @@ export class AddressService {
     }
 
     async deleteAddress(addressId: string, userId: string) {
+        const cleanId = typeof addressId === 'string' ? addressId.trim() : '';
+        if (!cleanId) throw new NotFoundError('Address not found');
+
         const profile = await this.getProfile(userId);
-        let addresses = this.parseAddresses(profile.address);
+        const { addresses } = this.parseAddresses(profile.address, userId);
         
-        const newAddresses = addresses.filter(a => a.id !== addressId);
+        const newAddresses = addresses.filter(a => a.id !== cleanId);
         if (newAddresses.length === addresses.length) throw new NotFoundError('Address not found');
 
         // If we deleted a default, make the first one left the default
-        if (addresses.find(a => a.id === addressId)?.is_default && newAddresses.length > 0) {
+        if (addresses.find(a => a.id === cleanId)?.is_default && newAddresses.length > 0) {
             newAddresses[0].is_default = true;
         }
 

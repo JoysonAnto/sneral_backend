@@ -139,7 +139,13 @@ export class AdminController {
     updatePlatformSettings = async (req: Request, res: Response, next: NextFunction) => {
         try {
             // req.body: { commission_rate?: number, gst_rate?: number, gst_enabled?: boolean }
-            const { commission_rate, gst_rate, gst_enabled } = req.body;
+            const {
+                commission_rate,
+                gst_rate,
+                gst_enabled,
+                wallet_promo_max_usage_percent,
+                wallet_customer_kyc_required,
+            } = req.body;
 
             const updates: { key: string; value: string; description?: string }[] = [];
 
@@ -165,6 +171,27 @@ export class AdminController {
 
             if (gst_enabled !== undefined) {
                 updates.push({ key: 'gst_enabled', value: String(gst_enabled === true || gst_enabled === 'true') });
+            }
+
+            if (wallet_promo_max_usage_percent !== undefined) {
+                const pct = parseFloat(wallet_promo_max_usage_percent);
+                if (isNaN(pct) || pct < 0 || pct > 100) {
+                    res.status(400).json({ success: false, message: 'wallet_promo_max_usage_percent must be between 0 and 100' });
+                    return;
+                }
+                updates.push({
+                    key: 'wallet_promo_max_usage_percent',
+                    value: pct.toString(),
+                    description: `Max promo/referral wallet balance usable per booking (${pct}%)`,
+                });
+            }
+
+            if (wallet_customer_kyc_required !== undefined) {
+                updates.push({
+                    key: 'wallet_customer_kyc_required',
+                    value: String(wallet_customer_kyc_required === true || wallet_customer_kyc_required === 'true'),
+                    description: 'Require RBI KYC verification before customer wallet top-up and withdrawal',
+                });
             }
 
             if (updates.length === 0) {

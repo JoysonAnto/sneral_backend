@@ -14,6 +14,9 @@ export const SETTINGS_KEYS = {
     PLATFORM_FEE_RAZORPAY: 'platform_fee_razorpay',
     PLATFORM_FEE_STRIPE: 'platform_fee_stripe',
     PLATFORM_FEE_WALLET: 'platform_fee_wallet',
+    WALLET_PROMO_MAX_USAGE_PERCENT: 'wallet_promo_max_usage_percent', // e.g. "20" = max 20% of booking payable via promo/referral balance
+    WALLET_CUSTOMER_KYC_REQUIRED: 'wallet_customer_kyc_required',     // "true" | "false" (RBI KYC gate for customer add/withdraw)
+    BOOKING_ADVANCE_PERCENT: 'booking_advance_percent',               // e.g. "30" = 30% upfront advance part-payment
 } as const;
 
 const DEFAULTS: Record<string, string> = {
@@ -26,6 +29,9 @@ const DEFAULTS: Record<string, string> = {
     [SETTINGS_KEYS.PLATFORM_FEE_RAZORPAY]: '15',
     [SETTINGS_KEYS.PLATFORM_FEE_STRIPE]: '15',
     [SETTINGS_KEYS.PLATFORM_FEE_WALLET]: '0',
+    [SETTINGS_KEYS.WALLET_PROMO_MAX_USAGE_PERCENT]: '20',
+    [SETTINGS_KEYS.WALLET_CUSTOMER_KYC_REQUIRED]: 'true',
+    [SETTINGS_KEYS.BOOKING_ADVANCE_PERCENT]: '30',
 };
 
 export class PlatformSettingsService {

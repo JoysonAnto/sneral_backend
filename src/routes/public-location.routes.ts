@@ -10,7 +10,7 @@ const router = Router();
 // GET /api/v1/public/locations/check-pincode/:pincode
 router.get('/check-pincode/:pincode', async (req: Request, res: Response) => {
     try {
-        const pincode = req.params.pincode?.trim();
+        const pincode = (req.params.pincode || '').replace(/\s+/g, '').trim();
         if (!pincode || pincode.length < 5) {
             return res.status(400).json({
                 success: false,
@@ -40,6 +40,7 @@ router.get('/check-pincode/:pincode', async (req: Request, res: Response) => {
                 area: {
                     id: area.id,
                     name: area.name,
+                    district_id: area.district_id,
                     district: area.district.name,
                     state: area.district.state.name
                 }
@@ -66,14 +67,14 @@ router.post('/pincode-waitlist', async (req: Request, res: Response) => {
     try {
         const { pincode, area_name, district_name, email, phone_number, user_id } = req.body;
 
-        if (!pincode || String(pincode).trim().length < 5) {
+        if (!pincode || String(pincode).replace(/\s+/g, '').length < 5) {
             return res.status(400).json({
                 success: false,
                 message: 'Valid pincode is required'
             });
         }
 
-        const cleanPincode = String(pincode).trim();
+        const cleanPincode = String(pincode).replace(/\s+/g, '').trim();
 
         const existing = await prisma.pincodeNotification.findFirst({
             where: {

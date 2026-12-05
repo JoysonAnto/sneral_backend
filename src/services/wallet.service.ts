@@ -1,6 +1,8 @@
 import prisma from '../config/database';
-import { NotFoundError, BadRequestError } from '../utils/errors';
+import { NotFoundError, BadRequestError, ForbiddenError } from '../utils/errors';
 import logger from '../utils/logger';
+import { CashfreeService } from './cashfree.service';
+import { PlatformSettingsService, SETTINGS_KEYS } from './platform-settings.service';
 
 
 interface AddMoneyData {
@@ -11,25 +13,68 @@ interface AddMoneyData {
 interface WithdrawData {
     amount: number;
     bankAccountId?: string;
+    payoutMethod?: 'UPI' | 'BANK';
+    upiId?: string;
+    accountHolderName?: string;
+    accountNumber?: string;
+    ifscCode?: string;
+    bankName?: string;
 }
 
 export class WalletService {
+    private settingsService = new PlatformSettingsService();
+    private cashfreeService = new CashfreeService();
+
+    private getAvailableWithdrawable(wallet: any): number {
+        const withdrawableTotal = typeof wallet?.withdrawable_balance === 'number'
+            ? wallet.withdrawable_balance
+            : Math.max(0, (wallet?.balance || 0) - (wallet?.promo_balance || 0));
+        return Math.max(0, withdrawableTotal - (wallet?.locked_balance || 0) - (wallet?.on_hold_balance || 0));
+    }
+
+    async getPromoUsageConfig(): Promise<{ maxPromoPercent: number; kycRequired: boolean }> {
+        const [pct, kycRequired] = await Promise.all([
+            this.settingsService.getNumeric(SETTINGS_KEYS.WALLET_PROMO_MAX_USAGE_PERCENT),
+            this.settingsService.getBool(SETTINGS_KEYS.WALLET_CUSTOMER_KYC_REQUIRED),
+        ]);
+        const clampedPct = isNaN(pct) ? 20 : Math.min(100, Math.max(0, pct));
+        return { maxPromoPercent: clampedPct, kycRequired };
+    }
+
     async getWalletBalance(userId: string) {
+        const user = await prisma.user.findUnique({
+            where: { id: userId },
+            select: {
+                id: true,
+                role: true,
+                phone_number: true,
+                kyc_status: true,
+                kyc_pan_verified: true,
+                kyc_aadhaar_verified: true,
+                kyc_pan_last4: true,
+                kyc_verified_name: true,
+                kyc_verified_at: true,
+            },
+        });
+
         let wallet = await prisma.wallet.findUnique({
             where: { user_id: userId },
         });
 
         // Create wallet if doesn't exist
         if (!wallet) {
+            const walletType = user?.role === 'SERVICE_PARTNER' || user?.role === 'BUSINESS_PARTNER' ? 'PROVIDER' : 'CUSTOMER';
             wallet = await prisma.wallet.create({
                 data: {
                     user_id: userId,
                     balance: 0,
+                    withdrawable_balance: 0,
+                    promo_balance: 0,
                     locked_balance: 0,
                     on_hold_balance: 0,
                     pending_payout: 0,
-                    type: 'CUSTOMER', // Default, will be updated based on role if needed
-                } as any, // Using 'as any' temporarily until client is regenerated
+                    type: walletType,
+                } as any,
             });
         }
 
@@ -50,103 +95,415 @@ export class WalletService {
             }
         });
 
+        const { maxPromoPercent, kycRequired } = await this.getPromoUsageConfig();
+        const promoBalance = (wallet as any).promo_balance ?? 0;
+        const withdrawableBalance = (wallet as any).withdrawable_balance ?? Math.max(0, wallet.balance - promoBalance);
+        const availableWithdrawableBalance = this.getAvailableWithdrawable({
+            ...wallet,
+            withdrawable_balance: withdrawableBalance,
+            promo_balance: promoBalance,
+        });
+
         return {
             balance: wallet.balance,
+            withdrawableBalance,
+            promoBalance,
+            availableWithdrawableBalance,
+            promoMaxUsagePercent: maxPromoPercent,
             currency: 'INR',
             lockedBalance: wallet.locked_balance,
-            // @ts-ignore: Property 'on_hold_balance' does not exist on type 'Wallet'
-            onHoldBalance: wallet.on_hold_balance || 0,
-            // @ts-ignore: Property 'pending_payout' does not exist on type 'Wallet'
-            pendingPayout: wallet.pending_payout || 0,
-            availableBalance: wallet.balance - wallet.locked_balance - ((wallet as any).on_hold_balance || 0),
+            onHoldBalance: (wallet as any).on_hold_balance || 0,
+            pendingPayout: (wallet as any).pending_payout || 0,
+            availableBalance: availableWithdrawableBalance + promoBalance,
             totalEarned: totalEarnings._sum.amount || 0,
             total_earned: totalEarnings._sum.amount || 0,
             pending: (wallet as any).pending_payout || wallet.locked_balance || 0,
+            kycRequired,
+            kycStatus: (user as any)?.kyc_status || 'PENDING',
+            kycPanVerified: Boolean((user as any)?.kyc_pan_verified),
+            kycAadhaarVerified: Boolean((user as any)?.kyc_aadhaar_verified),
+            kycPanLast4: (user as any)?.kyc_pan_last4 || null,
+            kycVerifiedName: (user as any)?.kyc_verified_name || null,
+            hasPhoneNumber: Boolean(user?.phone_number && user.phone_number.trim().length >= 8),
             transactions: transactions.map(t => ({
                 id: t.id,
                 type: t.type,
-                // @ts-ignore: Property 'category' does not exist on type 'Transaction'
-                category: t.category,
-                // @ts-ignore: Property 'status' does not exist on type 'Transaction'
-                status: t.status,
+                category: (t as any).category,
+                status: (t as any).status,
                 amount: t.amount,
                 description: t.description,
                 createdAt: t.created_at,
+                metadata: (t as any).metadata,
             })),
         };
     }
 
-    async addMoney(userId: string, data: AddMoneyData) {
-        // In production, this would integrate with payment gateway
-        // For now, we'll simulate the process
+    async getCustomerKycStatus(userId: string) {
+        const [user, { kycRequired }] = await Promise.all([
+            prisma.user.findUnique({
+                where: { id: userId },
+                select: {
+                    id: true,
+                    role: true,
+                    full_name: true,
+                    phone_number: true,
+                    kyc_status: true,
+                    kyc_pan_verified: true,
+                    kyc_aadhaar_verified: true,
+                    kyc_pan_last4: true,
+                    kyc_verified_name: true,
+                    kyc_verified_at: true,
+                },
+            }),
+            this.getPromoUsageConfig(),
+        ]);
+        if (!user) throw new NotFoundError('User not found');
 
-        let wallet = await prisma.wallet.findUnique({
-            where: { user_id: userId },
+        return {
+            kycRequired,
+            kycStatus: user.kyc_status,
+            panVerified: user.kyc_pan_verified,
+            aadhaarVerified: user.kyc_aadhaar_verified,
+            panLast4: user.kyc_pan_last4,
+            verifiedName: user.kyc_verified_name,
+            verifiedAt: user.kyc_verified_at,
+            canUseAddedWallet: !kycRequired || user.kyc_status === 'APPROVED',
+        };
+    }
+
+    async verifyCustomerPan(userId: string, pan: string, name?: string) {
+        const normalizedPan = pan.trim().toUpperCase();
+        const user = await prisma.user.findUnique({
+            where: { id: userId },
+            select: { id: true, full_name: true, kyc_aadhaar_verified: true },
+        });
+        if (!user) throw new NotFoundError('User not found');
+
+        const result = await this.cashfreeService.verifyPAN(normalizedPan, name || user.full_name);
+        if (!result.success || !result.verified) {
+            throw new BadRequestError(result.message || 'PAN verification failed');
+        }
+
+        const verifiedName = result.data?.registered_name || name || user.full_name;
+        const nextStatus = user.kyc_aadhaar_verified ? 'APPROVED' : 'PENDING_VERIFICATION';
+        await prisma.user.update({
+            where: { id: userId },
+            data: {
+                kyc_pan_verified: true,
+                kyc_pan_last4: normalizedPan.slice(-4),
+                kyc_verified_name: verifiedName,
+                kyc_reference_id: result.data?.reference_id ? String(result.data.reference_id) : undefined,
+                kyc_status: nextStatus as any,
+                ...(nextStatus === 'APPROVED' ? { kyc_verified_at: new Date() } : {}),
+            } as any,
         });
 
-        if (!wallet) {
-            wallet = await prisma.wallet.create({
+        return this.getCustomerKycStatus(userId);
+    }
+
+    async generateCustomerAadhaarOtp(_userId: string, aadhaarNumber: string) {
+        const cleanAadhaar = aadhaarNumber.replace(/\s+/g, '');
+        const result = await this.cashfreeService.aadhaarGenerateOTP(cleanAadhaar);
+        if (!result.success || !result.ref_id) {
+            throw new BadRequestError(result.message || 'Failed to generate Aadhaar OTP');
+        }
+        return {
+            refId: result.ref_id,
+            message: result.message || 'OTP sent to your Aadhaar-registered mobile number',
+        };
+    }
+
+    async verifyCustomerAadhaarOtp(userId: string, refId: string, otp: string) {
+        const user = await prisma.user.findUnique({
+            where: { id: userId },
+            select: { id: true, kyc_pan_verified: true, kyc_verified_name: true },
+        });
+        if (!user) throw new NotFoundError('User not found');
+
+        const result = await this.cashfreeService.aadhaarVerifyOTP(refId.trim(), otp.trim());
+        if (!result.success || !result.verified) {
+            throw new BadRequestError(result.message || 'Aadhaar OTP verification failed');
+        }
+
+        const aadhaarName = result.aadhaar_data?.name || user.kyc_verified_name;
+        const nextStatus = user.kyc_pan_verified ? 'APPROVED' : 'PENDING_VERIFICATION';
+        await prisma.user.update({
+            where: { id: userId },
+            data: {
+                kyc_aadhaar_verified: true,
+                ...(aadhaarName ? { kyc_verified_name: aadhaarName } : {}),
+                kyc_status: nextStatus as any,
+                ...(nextStatus === 'APPROVED' ? { kyc_verified_at: new Date() } : {}),
+            } as any,
+        });
+
+        return this.getCustomerKycStatus(userId);
+    }
+
+    async addMoney(_userId: string, _data: AddMoneyData) {
+        throw new BadRequestError('Direct wallet top-up is disabled. Please complete payment via Cashfree checkout (/wallet/topup/initiate).');
+    }
+
+    async initiateCashfreeTopup(userId: string, amount: number) {
+        const roundedAmount = parseFloat(Number(amount).toFixed(2));
+        if (isNaN(roundedAmount) || roundedAmount < 10) {
+            throw new BadRequestError('Minimum top-up amount is ₹10');
+        }
+
+        const [user, { kycRequired }] = await Promise.all([
+            prisma.user.findUnique({
+                where: { id: userId },
+                select: {
+                    id: true,
+                    role: true,
+                    full_name: true,
+                    email: true,
+                    phone_number: true,
+                    kyc_status: true,
+                },
+            }),
+            this.getPromoUsageConfig(),
+        ]);
+
+        if (!user) throw new NotFoundError('User not found');
+
+        if (user.role === 'CUSTOMER' && kycRequired && user.kyc_status !== 'APPROVED') {
+            throw new ForbiddenError('Complete RBI KYC verification (PAN + Aadhaar) before adding money to your wallet.');
+        }
+
+        if (!user.phone_number || user.phone_number.trim() === '') {
+            throw new BadRequestError('A valid phone number on your profile is required for Cashfree payment.');
+        }
+
+        const cashfreeOrderId = `TOPUP_${userId.slice(0, 8)}_${Date.now()}`;
+        const cfOrder = await this.cashfreeService.createOrder(
+            cashfreeOrderId,
+            roundedAmount,
+            userId,
+            user.phone_number,
+            user.full_name,
+            user.email
+        );
+
+        if (!cfOrder.success || !cfOrder.data?.payment_session_id) {
+            throw new BadRequestError(cfOrder.message || 'Failed to initiate Cashfree wallet top-up');
+        }
+
+        const wallet = await this.getOrCreateWallet(prisma, userId, user.role);
+        const pendingTx = await prisma.transaction.create({
+            data: {
+                user_id: userId,
+                type: 'WALLET_TOPUP',
+                category: 'CREDIT',
+                status: 'PENDING',
+                amount: roundedAmount,
+                description: 'Wallet top-up via Cashfree',
+                balance_before: wallet.balance,
+                balance_after: wallet.balance,
+                metadata: {
+                    gateway: 'CASHFREE',
+                    cashfree_order_id: cashfreeOrderId,
+                    payment_session_id: cfOrder.data.payment_session_id,
+                    bucket: 'withdrawable_balance',
+                } as any,
+            } as any,
+        });
+
+        return {
+            transactionId: pendingTx.id,
+            orderId: cashfreeOrderId,
+            paymentSessionId: cfOrder.data.payment_session_id,
+            amount: roundedAmount,
+            currency: 'INR',
+            status: 'PENDING',
+            environment: process.env.CASHFREE_ENV === 'production' ? 'production' : 'sandbox',
+            message: 'Cashfree wallet top-up session created',
+        };
+    }
+
+    async verifyCashfreeTopup(userId: string, orderId: string) {
+        const cleanOrderId = orderId?.trim();
+        if (!cleanOrderId) {
+            throw new BadRequestError('Cashfree orderId is required');
+        }
+
+        const candidateTxs = await prisma.transaction.findMany({
+            where: {
+                user_id: userId,
+                type: 'WALLET_TOPUP',
+            },
+            orderBy: { created_at: 'desc' },
+            take: 50,
+        });
+
+        const txRecord = candidateTxs.find((t: any) => t.metadata?.cashfree_order_id === cleanOrderId);
+        if (!txRecord) {
+            throw new NotFoundError('Wallet top-up transaction not found for this order');
+        }
+
+        if ((txRecord as any).status === 'COMPLETED') {
+            const wallet = await prisma.wallet.findUnique({ where: { user_id: userId } });
+            return {
+                transactionId: txRecord.id,
+                orderId: cleanOrderId,
+                amount: txRecord.amount,
+                newBalance: wallet?.balance ?? txRecord.balance_after,
+                withdrawableBalance: (wallet as any)?.withdrawable_balance ?? wallet?.balance ?? 0,
+                status: 'COMPLETED',
+                alreadyProcessed: true,
+                message: 'Wallet top-up already verified',
+            };
+        }
+
+        const cfResult = await this.cashfreeService.getOrderStatus(cleanOrderId);
+        if (!cfResult.success) {
+            throw new BadRequestError(cfResult.message || 'Failed to verify top-up with Cashfree');
+        }
+
+        if (cfResult.status === 'PAID') {
+            const updated = await prisma.$transaction(async (trx) => {
+                const freshTx = await trx.transaction.findUnique({ where: { id: txRecord.id } });
+                if (!freshTx) throw new NotFoundError('Top-up transaction not found');
+                if ((freshTx as any).status === 'COMPLETED') {
+                    const existingWallet = await trx.wallet.findUnique({ where: { user_id: userId } });
+                    return { wallet: existingWallet!, tx: freshTx, alreadyProcessed: true };
+                }
+
+                const wallet = await this.getOrCreateWallet(trx, userId);
+                const updatedWallet = await trx.wallet.update({
+                    where: { user_id: userId },
+                    data: {
+                        balance: { increment: freshTx.amount },
+                        withdrawable_balance: { increment: freshTx.amount },
+                    } as any,
+                });
+
+                const updatedTx = await trx.transaction.update({
+                    where: { id: freshTx.id },
+                    data: {
+                        status: 'COMPLETED',
+                        balance_before: wallet.balance,
+                        balance_after: updatedWallet.balance,
+                        metadata: {
+                            ...((freshTx as any).metadata || {}),
+                            gateway_status: cfResult.status,
+                            gateway_data: cfResult.data,
+                            verified_at: new Date().toISOString(),
+                        } as any,
+                    } as any,
+                });
+
+                return { wallet: updatedWallet, tx: updatedTx, alreadyProcessed: false };
+            });
+
+            return {
+                transactionId: updated.tx.id,
+                orderId: cleanOrderId,
+                amount: txRecord.amount,
+                newBalance: updated.wallet.balance,
+                withdrawableBalance: (updated.wallet as any).withdrawable_balance,
+                status: 'COMPLETED',
+                alreadyProcessed: updated.alreadyProcessed,
+                message: `₹${txRecord.amount} added to your wallet successfully`,
+            };
+        }
+
+        if (cfResult.status === 'FAILED' || cfResult.status === 'CANCELLED' || cfResult.status === 'EXPIRED') {
+            await prisma.transaction.update({
+                where: { id: txRecord.id },
                 data: {
-                    user_id: userId,
-                    balance: 0,
-                    locked_balance: 0,
-                    on_hold_balance: 0,
-                    pending_payout: 0,
+                    status: 'FAILED',
+                    metadata: {
+                        ...((txRecord as any).metadata || {}),
+                        gateway_status: cfResult.status,
+                    } as any,
                 } as any,
             });
         }
 
-        // Create transaction and update wallet
-        const result = await prisma.$transaction(async (tx) => {
-            const updatedWallet = await tx.wallet.update({
-                where: { user_id: userId },
-                data: {
-                    balance: { increment: data.amount },
-                },
-            });
-
-            const transaction = await tx.transaction.create({
-                data: {
-                    user_id: userId,
-                    type: 'WALLET_TOPUP',
-                    category: 'CREDIT',
-                    status: 'COMPLETED',
-                    amount: data.amount,
-                    description: `Wallet top-up via ${data.method}`,
-                    balance_before: wallet!.balance,
-                    balance_after: updatedWallet.balance,
-                } as any,
-            });
-
-            return { wallet: updatedWallet, transaction };
-        });
-
         return {
-            transactionId: result.transaction.id,
-            amount: data.amount,
-            newBalance: result.wallet.balance,
-            method: data.method,
-            status: 'COMPLETED',
-            message: 'Money added to wallet successfully',
+            transactionId: txRecord.id,
+            orderId: cleanOrderId,
+            amount: txRecord.amount,
+            status: cfResult.status || 'PENDING',
+            message: `Top-up payment is in ${cfResult.status || 'PENDING'} state`,
         };
     }
 
     async withdraw(userId: string, data: WithdrawData) {
-        // Get user role to check if they're a partner
-        const user = await prisma.user.findUnique({
-            where: { id: userId },
-            select: { role: true },
-        });
+        const [user, { kycRequired }] = await Promise.all([
+            prisma.user.findUnique({
+                where: { id: userId },
+                select: { id: true, role: true, full_name: true, kyc_status: true },
+            }),
+            this.getPromoUsageConfig(),
+        ]);
 
-        if (!user || !['SERVICE_PARTNER', 'BUSINESS_PARTNER'].includes(user.role)) {
-            throw new BadRequestError('Only partners can withdraw funds');
+        if (!user || !['CUSTOMER', 'SERVICE_PARTNER', 'BUSINESS_PARTNER'].includes(user.role)) {
+            throw new ForbiddenError('Unauthorized account type for withdrawal');
         }
 
-        if (data.amount < 100) {
-            throw new BadRequestError('Minimum withdrawal amount is ₹100');
+        const isCustomer = user.role === 'CUSTOMER';
+        if (isCustomer && kycRequired && user.kyc_status !== 'APPROVED') {
+            throw new ForbiddenError('Complete RBI KYC verification (PAN + Aadhaar) before withdrawing funds.');
         }
 
-        // Create withdrawal request inside transaction so availableBalance check is atomic
+        const withdrawAmount = Number(data.amount);
+        if (!withdrawAmount || isNaN(withdrawAmount) || withdrawAmount < (isCustomer ? 1 : 100)) {
+            throw new BadRequestError(
+                isCustomer ? 'Minimum withdrawal amount is ₹1' : 'Minimum withdrawal amount is ₹100'
+            );
+        }
+
+        // Resolve payout destination (UPI / Bank Account)
+        let payoutDetails: Record<string, any> = {};
+        if (data.upiId && data.upiId.trim()) {
+            const upi = data.upiId.trim();
+            if (!upi.includes('@')) {
+                throw new BadRequestError('Please enter a valid UPI ID (e.g. name@upi)');
+            }
+            payoutDetails = {
+                type: 'UPI',
+                upi_id: upi,
+                account_holder: data.accountHolderName?.trim() || user.full_name,
+            };
+        } else if (data.accountNumber && data.ifscCode) {
+            payoutDetails = {
+                type: 'BANK',
+                account_holder: data.accountHolderName?.trim() || user.full_name,
+                account_number: data.accountNumber.trim(),
+                ifsc_code: data.ifscCode.trim().toUpperCase(),
+                ifsc: data.ifscCode.trim().toUpperCase(),
+                bank_name: data.bankName?.trim() || 'Bank Account',
+            };
+        } else if (!isCustomer) {
+            const partner = await prisma.servicePartner.findUnique({
+                where: { user_id: userId },
+                include: { payout_methods: true },
+            });
+            const method = data.bankAccountId
+                ? partner?.payout_methods?.find((m) => m.id === data.bankAccountId)
+                : partner?.payout_methods?.find((m) => m.is_default) || partner?.payout_methods?.[0];
+            if (method) {
+                payoutDetails = {
+                    type: method.type,
+                    upi_id: method.upi_id,
+                    account_number: method.account_number,
+                    ifsc_code: method.ifsc_code,
+                    ifsc: method.ifsc_code,
+                    bank_name: method.bank_name,
+                    account_holder: method.account_holder,
+                };
+            } else if ((partner as any)?.bank_account) {
+                payoutDetails = (partner as any).bank_account;
+            }
+        }
+
+        if (isCustomer && Object.keys(payoutDetails).length === 0) {
+            throw new BadRequestError('Please provide a UPI ID or Bank Account details for withdrawal');
+        }
+
+        // Create withdrawal request inside transaction so availableWithdrawable check is atomic
         const result = await prisma.$transaction(async (tx) => {
             const wallet = await tx.wallet.findUnique({
                 where: { user_id: userId },
@@ -156,44 +513,71 @@ export class WalletService {
                 throw new NotFoundError('Wallet not found');
             }
 
-            // Calculate available balance (Total - Locked - OnHold)
-            // @ts-ignore
-            const availableBalance = wallet.balance - wallet.locked_balance - (wallet.on_hold_balance || 0);
+            const promoBalance = (wallet as any).promo_balance || 0;
+            const availableWithdrawable = this.getAvailableWithdrawable(wallet);
 
-            if (data.amount > availableBalance) {
-                throw new BadRequestError(`Insufficient available balance. Available: ₹${availableBalance}`);
+            if (withdrawAmount > availableWithdrawable) {
+                if (promoBalance > 0) {
+                    throw new BadRequestError(
+                        `Only added/refundable money (₹${availableWithdrawable}) can be withdrawn. ₹${promoBalance} in promo/referral credits can only be used on bookings.`
+                    );
+                }
+                throw new BadRequestError(`Insufficient withdrawable balance. Available: ₹${availableWithdrawable}`);
             }
 
             const updatedWallet = await tx.wallet.update({
                 where: { user_id: userId },
                 data: {
-                    // Start by locking the balance (moved to pending_payout implicitly via locked_balance logic or explicit field)
-                    // We stick to locked_balance for legacy logic but also update pending_payout for tracking
-                    locked_balance: { increment: data.amount },
-                    pending_payout: { increment: data.amount }
+                    locked_balance: { increment: withdrawAmount },
+                    pending_payout: { increment: withdrawAmount },
                 } as any,
+            });
+
+            const withdrawalReq = await tx.withdrawalRequest.create({
+                data: {
+                    user_id: userId,
+                    amount: withdrawAmount,
+                    bank_account: payoutDetails,
+                    status: 'PENDING',
+                    admin_notes: isCustomer
+                        ? `Customer wallet withdrawal (${payoutDetails.type || 'BANK'})`
+                        : 'Wallet withdrawal request',
+                },
             });
 
             const transaction = await tx.transaction.create({
                 data: {
                     user_id: userId,
                     type: 'PAYOUT',
-                    category: 'DEBIT', // It's a hold technically until processed, but we debited available balance
+                    category: 'DEBIT',
                     status: 'PENDING',
-                    amount: data.amount, // Negative? No, amount is absolute
-                    description: 'Withdrawal request initiated',
+                    amount: withdrawAmount,
+                    description: payoutDetails.type === 'UPI'
+                        ? `Withdrawal request to UPI (${payoutDetails.upi_id})`
+                        : `Withdrawal request to Bank (${payoutDetails.account_number || 'Linked Account'})`,
                     balance_before: wallet.balance,
-                    balance_after: updatedWallet.balance, // Total balance unchanged yet, only locked/available changed
+                    balance_after: updatedWallet.balance,
+                    metadata: {
+                        withdrawal_request_id: withdrawalReq.id,
+                        payout_method: payoutDetails.type || 'BANK',
+                    } as any,
                 } as any,
             });
 
-            return { wallet: updatedWallet, transaction };
+            await tx.withdrawalRequest.update({
+                where: { id: withdrawalReq.id },
+                data: { transaction_id: transaction.id },
+            });
+
+            return { wallet: updatedWallet, transaction, withdrawalReq };
         });
 
         return {
+            withdrawalRequestId: result.withdrawalReq.id,
             transactionId: result.transaction.id,
-            amount: data.amount,
+            amount: withdrawAmount,
             newBalance: result.wallet.balance,
+            availableWithdrawableBalance: this.getAvailableWithdrawable(result.wallet),
             status: 'PROCESSING',
             estimatedTime: '2-3 business days',
             message: 'Withdrawal request submitted successfully',
@@ -340,13 +724,14 @@ export class WalletService {
                     `Business share for booking #${booking.booking_number}`);
             }
 
-            // D. Service Partner — credited to wallet balance
+            // D. Service Partner — credited to wallet balance & withdrawable_balance
             if (servicePartnerUser) {
-                const spWallet = await this.getOrCreateWallet(tx, servicePartnerUser.id);
+                const spWallet = await this.getOrCreateWallet(tx, servicePartnerUser.id, 'SERVICE_PARTNER');
                 await tx.wallet.update({
                     where: { user_id: servicePartnerUser.id },
                     data: {
-                        balance: { increment: servicePartnerShare }
+                        balance: { increment: servicePartnerShare },
+                        withdrawable_balance: { increment: servicePartnerShare },
                     } as any
                 });
                 await tx.transaction.create({
@@ -403,8 +788,9 @@ export class WalletService {
         const updatedWallet = await tx.wallet.update({
             where: { user_id: userId },
             data: {
-                balance: { increment: amount }
-            }
+                balance: { increment: amount },
+                withdrawable_balance: { increment: amount },
+            } as any
         });
 
         await tx.transaction.create({
@@ -424,33 +810,104 @@ export class WalletService {
         return updatedWallet;
     }
 
-    private async getOrCreateWallet(tx: any, userId: string) {
+    private async getOrCreateWallet(tx: any, userId: string, role?: string) {
         let wallet = await tx.wallet.findUnique({ where: { user_id: userId } });
         if (!wallet) {
+            const walletType = role === 'SERVICE_PARTNER' || role === 'BUSINESS_PARTNER' ? 'PROVIDER' : 'CUSTOMER';
             wallet = await tx.wallet.create({
                 data: {
                     user_id: userId,
                     balance: 0,
+                    withdrawable_balance: 0,
+                    promo_balance: 0,
                     locked_balance: 0,
                     on_hold_balance: 0,
                     pending_payout: 0,
-                    type: 'CUSTOMER' // Default
+                    type: walletType,
                 } as any
             });
         }
         return wallet;
     }
 
-    // Internal method to process booking payment (Customer pays)
+    /**
+     * Deduct only promotional/referral wallet balance up to admin-configured booking % cap.
+     * Can be used by any customer (even before RBI KYC) when booking services.
+     */
+    async applyPromoWalletForBooking(userId: string, bookingId: string, orderTotal: number) {
+        if (orderTotal <= 0) return { promoUsed: 0 };
+        const { maxPromoPercent } = await this.getPromoUsageConfig();
+        if (maxPromoPercent <= 0) return { promoUsed: 0 };
+
+        return prisma.$transaction(async (tx) => {
+            const wallet = await tx.wallet.findUnique({ where: { user_id: userId } });
+            const promoBalance = (wallet as any)?.promo_balance || 0;
+            if (!wallet || promoBalance <= 0) {
+                return { promoUsed: 0 };
+            }
+
+            const maxAllowed = parseFloat(((orderTotal * maxPromoPercent) / 100).toFixed(2));
+            const promoUsed = parseFloat(Math.min(promoBalance, maxAllowed, wallet.balance).toFixed(2));
+            if (promoUsed <= 0) {
+                return { promoUsed: 0 };
+            }
+
+            const updatedWallet = await tx.wallet.update({
+                where: { user_id: userId },
+                data: {
+                    balance: { decrement: promoUsed },
+                    promo_balance: { decrement: promoUsed },
+                } as any,
+            });
+
+            await tx.transaction.create({
+                data: {
+                    user_id: userId,
+                    type: 'BOOKING_PAYMENT',
+                    category: 'DEBIT',
+                    status: 'COMPLETED',
+                    amount: promoUsed,
+                    description: `Promo/referral wallet credit (${maxPromoPercent}% max cap) applied to booking #${bookingId}`,
+                    balance_before: wallet.balance,
+                    balance_after: updatedWallet.balance,
+                    booking_id: bookingId,
+                    metadata: {
+                        promo_used: promoUsed,
+                        withdrawable_used: 0,
+                        max_promo_percent: maxPromoPercent,
+                    } as any,
+                } as any,
+            });
+
+            return { promoUsed };
+        });
+    }
+
+    // Internal method to process booking payment (Customer pays via Wallet)
     async processBookingPayment(userId: string, bookingId: string, amount: number) {
+        const { maxPromoPercent } = await this.getPromoUsageConfig();
+
         const result = await prisma.$transaction(async (tx) => {
             const wallet = await tx.wallet.findUnique({
                 where: { user_id: userId },
             });
 
-            // @ts-ignore
-            const availableBalance = wallet ? wallet.balance - wallet.locked_balance - (wallet.on_hold_balance || 0) : 0;
-            if (!wallet || availableBalance < amount) {
+            if (!wallet) {
+                throw new BadRequestError('Insufficient wallet balance');
+            }
+
+            const promoBalance = (wallet as any).promo_balance || 0;
+            const availableWithdrawable = this.getAvailableWithdrawable(wallet);
+            const maxPromoAllowed = parseFloat(((amount * maxPromoPercent) / 100).toFixed(2));
+            const promoUsed = parseFloat(Math.min(promoBalance, maxPromoAllowed).toFixed(2));
+            const withdrawableNeeded = parseFloat((amount - promoUsed).toFixed(2));
+
+            if (availableWithdrawable < withdrawableNeeded) {
+                if (promoBalance > promoUsed) {
+                    throw new BadRequestError(
+                        `Promo/referral credits can cover up to ${maxPromoPercent}% (₹${promoUsed}) per booking. Add ₹${(withdrawableNeeded - availableWithdrawable).toFixed(2)} more to pay the remainder.`
+                    );
+                }
                 throw new BadRequestError('Insufficient wallet balance');
             }
 
@@ -458,7 +915,9 @@ export class WalletService {
                 where: { user_id: userId },
                 data: {
                     balance: { decrement: amount },
-                },
+                    ...(promoUsed > 0 ? { promo_balance: { decrement: promoUsed } } : {}),
+                    ...(withdrawableNeeded > 0 ? { withdrawable_balance: { decrement: withdrawableNeeded } } : {}),
+                } as any,
             });
 
             const transaction = await tx.transaction.create({
@@ -472,6 +931,11 @@ export class WalletService {
                     balance_before: wallet.balance,
                     balance_after: updatedWallet.balance,
                     booking_id: bookingId,
+                    metadata: {
+                        promo_used: promoUsed,
+                        withdrawable_used: withdrawableNeeded,
+                        max_promo_percent: maxPromoPercent,
+                    } as any,
                 } as any,
             });
 
@@ -496,7 +960,8 @@ export class WalletService {
                 where: { user_id: userId },
                 data: {
                     balance: { increment: amount },
-                },
+                    withdrawable_balance: { increment: amount },
+                } as any,
             });
 
             const transaction = await tx.transaction.create({
@@ -510,6 +975,7 @@ export class WalletService {
                     booking_id: bookingId,
                     balance_before: wallet.balance,
                     balance_after: updatedWallet.balance,
+                    metadata: { bucket: 'withdrawable_balance' } as any,
                 } as any,
             });
 

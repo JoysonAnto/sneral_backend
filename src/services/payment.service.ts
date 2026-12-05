@@ -112,6 +112,16 @@ export class PaymentService {
                 console.error(`Failed to confirm coupon redemption for booking ${data.bookingId}:`, couponErr);
             }
 
+            // Confirm booking & begin searching for partners after upfront advance payment
+            if (booking.status === 'PENDING') {
+                try {
+                    const { BookingService } = await import('./booking.service');
+                    await new BookingService().confirmAndStartPartnerSearch(data.bookingId, userId);
+                } catch (confirmErr) {
+                    console.error(`Failed confirming booking after wallet advance payment ${data.bookingId}:`, confirmErr);
+                }
+            }
+
             return {
                 paymentId: payment.id,
                 amount: payment.amount,
@@ -215,6 +225,7 @@ export class PaymentService {
                 currency: 'INR',
                 status: 'PENDING',
                 method: 'CASHFREE',
+                environment: process.env.CASHFREE_ENV === 'production' ? 'production' : 'sandbox',
                 message: 'Cashfree payment session created successfully',
             };
         } else {
@@ -344,6 +355,15 @@ export class PaymentService {
             console.error(`Failed to confirm coupon redemption for booking ${payment.booking_id}:`, couponErr);
         }
 
+        if (payment.booking.status === 'PENDING') {
+            try {
+                const { BookingService } = await import('./booking.service');
+                await new BookingService().confirmAndStartPartnerSearch(payment.booking_id, userId);
+            } catch (confirmErr) {
+                console.error(`Failed confirming booking after Razorpay payment ${payment.booking_id}:`, confirmErr);
+            }
+        }
+
         return {
             status: 'COMPLETED',
             paymentId,
@@ -447,6 +467,15 @@ export class PaymentService {
                 await couponService.confirmCouponRedemption(payment.booking_id);
             } catch (couponErr) {
                 console.error(`Failed to confirm coupon redemption for booking ${payment.booking_id}:`, couponErr);
+            }
+
+            if (payment.booking.status === 'PENDING') {
+                try {
+                    const { BookingService } = await import('./booking.service');
+                    await new BookingService().confirmAndStartPartnerSearch(payment.booking_id, userId);
+                } catch (confirmErr) {
+                    console.error(`Failed confirming booking after Cashfree payment ${payment.booking_id}:`, confirmErr);
+                }
             }
 
             return {

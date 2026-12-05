@@ -181,12 +181,13 @@ export class CashfreeService {
             logger.info('Cashfree PAN Response:', data);
 
             if (response.ok) {
+                const isVerified = data.valid === true || data.status === 'VALID' || data.code === 200;
                 return {
                     success: true,
-                    verified: data.code === 200,
+                    verified: isVerified,
                     nameMatch: data.name_match_score,
                     data,
-                    message: 'PAN verification completed',
+                    message: data.message || (isVerified ? 'PAN verification completed' : 'PAN could not be verified'),
                 };
             } else {
                 return { success: false, message: data.message || 'PAN verification failed', error: data };
@@ -239,11 +240,12 @@ export class CashfreeService {
             const data = await response.json() as any;
 
             if (response.ok) {
+                const isVerified = data.status === 'VALID' || data.valid === true || data.code === 200;
                 return {
                     success: true,
-                    verified: data.code === 200,
+                    verified: isVerified,
                     aadhaar_data: data,
-                    message: 'Aadhaar OTP verified successfully',
+                    message: data.message || (isVerified ? 'Aadhaar OTP verified successfully' : 'Aadhaar OTP verification did not succeed'),
                 };
             } else {
                 return { success: false, message: data.message || 'Aadhaar OTP verification failed', error: data };

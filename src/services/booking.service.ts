@@ -36,6 +36,12 @@ interface CreateBookingData {
     serviceAddress: string;
     serviceLatitude: number;
     serviceLongitude: number;
+    contactName?: string;
+    contact_name?: string;
+    contactPhone?: string;
+    contact_phone?: string;
+    deferPartnerSearch?: boolean;
+    defer_partner_search?: boolean;
     paymentMethod?: string;
     specialInstructions?: string;
     businessPartnerId?: string;
@@ -45,6 +51,8 @@ interface CreateBookingData {
     scheduledDateTime?: string;
     couponCode?: string;
     couponId?: string;
+    useWalletPromo?: boolean;
+    use_wallet_promo?: boolean;
     requiredPartnersCount?: number;
     required_partners_count?: number;
 }
@@ -96,6 +104,27 @@ export class BookingService {
             }
             itemsByCategory.get(categoryId)!.push(service);
         }
+
+        // Fetch customer defaults for recipient contact confirmation + advance % setting
+        const [customerRecord, advanceSettingPct] = await Promise.all([
+            prisma.user.findUnique({
+                where: { id: customerId },
+                select: { id: true, full_name: true, phone_number: true },
+            }),
+            (async () => {
+                try {
+                    const { PlatformSettingsService, SETTINGS_KEYS } = await import('./platform-settings.service');
+                    const pct = await new PlatformSettingsService().getNumeric(SETTINGS_KEYS.BOOKING_ADVANCE_PERCENT);
+                    return isNaN(pct) ? 30 : Math.min(100, Math.max(0, pct));
+                } catch {
+                    return 30;
+                }
+            })(),
+        ]);
+
+        const resolvedContactName = (data.contactName || data.contact_name || customerRecord?.full_name || '').trim() || null;
+        const resolvedContactPhone = (data.contactPhone || data.contact_phone || customerRecord?.phone_number || '').trim() || null;
+        const deferSearch = Boolean(data.deferPartnerSearch || data.defer_partner_search);
 
         const createdBookings = [];
         const groupId = itemsByCategory.size > 1 ? `GRP${Date.now()}` : null; // Only group if multiple bookings
@@ -174,8 +203,8 @@ export class BookingService {
             remainingCouponDiscount -= bookingDiscount;
 
             const totalAmount = Math.max(0, originalSubtotal - bookingDiscount);
-            const advanceAmount = totalAmount * 0.3;
-            const remainingAmount = totalAmount - advanceAmount;
+            const advanceAmount = parseFloat(((totalAmount * advanceSettingPct) / 100).toFixed(2));
+            const remainingAmount = parseFloat((totalAmount - advanceAmount).toFixed(2));
 
             // Create Booking Record
             const booking = await prisma.booking.create({
@@ -189,13 +218,17 @@ export class BookingService {
                     service_address: data.serviceAddress,
                     service_latitude: data.serviceLatitude,
                     service_longitude: data.serviceLongitude,
+                    contact_name: resolvedContactName,
+                    contact_phone: resolvedContactPhone,
                     total_amount: totalAmount,
                     advance_amount: advanceAmount,
                     remaining_amount: remainingAmount,
                     coupon_id: bookingDiscount > 0 && appliedCoupon ? appliedCoupon.id : null,
                     discount_amount: bookingDiscount,
-                    payment_method: data.paymentMethod as any,
-                    payment_status: data.paymentMethod === 'CASH' ? 'PENDING' : 'PENDING', // PENDING for online too until webhook
+                    payment_method: (['CASHFREE', 'RAZORPAY', 'STRIPE', 'ONLINE'].includes(String(data.paymentMethod || '').toUpperCase())
+                        ? 'UPI'
+                        : data.paymentMethod) as any,
+                    payment_status: 'PENDING',
                     special_instructions: data.specialInstructions,
                     business_partner_id: data.businessPartnerId,
                     dynamic_multiplier: data.dynamicMultiplier || 1.0,
@@ -212,7 +245,9 @@ export class BookingService {
                         create: {
                             status: 'PENDING',
                             changed_by: customerId,
-                            notes: 'Booking created'
+                            notes: deferSearch && advanceAmount > 0
+                                ? 'Booking created — awaiting advance part-payment confirmation'
+                                : 'Booking created'
                         }
                     }
                 } as any,
@@ -244,21 +279,102 @@ export class BookingService {
                 }
             }
 
-            // Explicitly notify all connected admins across all regions immediately
-            this.broadcastBookingCreated(booking);
+            // Apply promotional/referral wallet balance up to admin-configured % cap (no KYC required)
+            const applyPromo = data.useWalletPromo === true || data.use_wallet_promo === true;
+            if (applyPromo && booking.total_amount > 0) {
+                try {
+                    const { WalletService } = await import('./wallet.service');
+                    const walletService = new WalletService();
+                    const { promoUsed } = await walletService.applyPromoWalletForBooking(
+                        customerId,
+                        booking.id,
+                        booking.total_amount
+                    );
+                    if (promoUsed > 0) {
+                        const updatedTotal = parseFloat(Math.max(0, booking.total_amount - promoUsed).toFixed(2));
+                        const updatedAdvance = parseFloat(((updatedTotal * advanceSettingPct) / 100).toFixed(2));
+                        const updatedRemaining = parseFloat((updatedTotal - updatedAdvance).toFixed(2));
+                        await prisma.booking.update({
+                            where: { id: booking.id },
+                            data: {
+                                total_amount: updatedTotal,
+                                advance_amount: updatedAdvance,
+                                remaining_amount: updatedRemaining,
+                                wallet_promo_discount: promoUsed,
+                            } as any,
+                        });
+                        booking.total_amount = updatedTotal;
+                        booking.advance_amount = updatedAdvance;
+                        booking.remaining_amount = updatedRemaining;
+                        (booking as any).wallet_promo_discount = promoUsed;
+                    }
+                } catch (promoErr) {
+                    logger.error(`Failed applying promo wallet credits to booking ${booking.id}:`, promoErr);
+                }
+            }
 
             createdBookings.push(booking);
 
-            // Trigger Partner Matching Logic for this booking
-            if (data.businessPartnerId) {
-                await this.assignToBusinessPartner(booking, data.businessPartnerId, customerId);
+            // When advance part-payment is required upfront, defer partner search until advance is paid
+            if (deferSearch && booking.advance_amount > 0) {
+                logger.info(`Booking ${booking.booking_number} awaiting advance payment (₹${booking.advance_amount}) before searching partners.`);
             } else {
-                await this.updateBookingStatus(booking.id, 'SEARCHING_PARTNER', customerId, 'Finding available partners');
-                this.findAndNotifyPartners(booking.id).catch(err => logger.error(`Assignment error for ${booking.id}:`, err));
+                this.broadcastBookingCreated(booking);
+                if (data.businessPartnerId) {
+                    await this.assignToBusinessPartner(booking, data.businessPartnerId, customerId);
+                } else {
+                    await this.updateBookingStatus(booking.id, 'SEARCHING_PARTNER', customerId, 'Finding available partners');
+                    this.findAndNotifyPartners(booking.id).catch(err => logger.error(`Assignment error for ${booking.id}:`, err));
+                }
             }
         }
 
         return createdBookings;
+    }
+
+    /**
+     * Confirm booking after advance part-payment completes and begin searching/assigning partners.
+     */
+    async confirmAndStartPartnerSearch(bookingId: string, actorUserId: string) {
+        const booking = await prisma.booking.findUnique({
+            where: { id: bookingId },
+            include: {
+                items: { include: { service: { include: { category: true } } } },
+                customer: { select: { id: true, email: true, full_name: true, phone_number: true } },
+            },
+        });
+
+        if (!booking || booking.status !== 'PENDING') {
+            return;
+        }
+
+        this.broadcastBookingCreated(booking);
+
+        try {
+            await this.notificationService.createNotification(
+                booking.customer_id,
+                'BOOKING_CONFIRMED',
+                'Booking Confirmed',
+                `Advance payment received for #${booking.booking_number}. Finding a verified partner near your selected location.`,
+                { bookingId: booking.id }
+            );
+        } catch (err) {
+            logger.warn(`Failed creating confirmation notification for booking ${bookingId}:`, err);
+        }
+
+        if (booking.business_partner_id) {
+            await this.assignToBusinessPartner(booking, booking.business_partner_id, actorUserId);
+        } else {
+            await this.updateBookingStatus(
+                booking.id,
+                'SEARCHING_PARTNER',
+                actorUserId,
+                'Advance payment verified — booking confirmed, searching for partners'
+            );
+            this.findAndNotifyPartners(booking.id).catch(err =>
+                logger.error(`Assignment error after advance payment for ${booking.id}:`, err)
+            );
+        }
     }
 
     private async assignToBusinessPartner(booking: any, businessPartnerId: string, customerId: string) {
@@ -365,7 +481,7 @@ export class BookingService {
                             category: serviceItem.service.category.name,
                         },
                         customer: {
-                            name: booking.customer.full_name,
+                            name: (booking as any).contact_name || booking.customer.full_name,
                         },
                         location: booking.service_address,
                         amount: booking.total_amount,
@@ -501,7 +617,12 @@ export class BookingService {
                     },
                 }
             });
-            if (partner && (booking.status === 'SEARCHING_PARTNER' || booking.status === 'PENDING')) {
+            const isAwaitingAdvance =
+                booking.status === 'PENDING' &&
+                booking.payment_status === 'PENDING' &&
+                ((booking as any).advance_amount || 0) > 0;
+
+            if (partner && !isAwaitingAdvance && (booking.status === 'SEARCHING_PARTNER' || booking.status === 'PENDING')) {
                 const partnerServiceIds = new Set(partner.services.map(s => s.service_id));
                 // Check if any item in booking matches partner's category or mapped services
                 const hasMatchingOffering = booking.items.some(
@@ -584,12 +705,17 @@ export class BookingService {
                     }
                 ];
 
-                // If approved and has a category, also see unassigned pending jobs in that category
+                // If approved and has a category, also see unassigned searching jobs in that category (never unpaid PENDING bookings)
                 if (currentPartner.kyc_status === 'APPROVED' && currentPartner.category_id) {
                     orConditions.push({
                         AND: [
                             { partner_id: null },
-                            { status: { in: ['SEARCHING_PARTNER', 'PENDING'] } },
+                            {
+                                OR: [
+                                    { status: 'SEARCHING_PARTNER' },
+                                    { status: 'PENDING', payment_status: { not: 'PENDING' } },
+                                ],
+                            },
                             { items: { some: { service: { category_id: currentPartner.category_id } } } }
                         ]
                     });
@@ -1145,6 +1271,13 @@ export class BookingService {
         if (!allowedStatuses.includes(booking.status)) {
             logger.warn(`[Dispatch] Invalid status for assignment: ${booking.status} (Booking: ${bookingId})`);
             throw new BadRequestError(`Booking cannot be assigned in current status: ${booking.status}`);
+        }
+        if (
+            booking.status === 'PENDING' &&
+            booking.payment_status === 'PENDING' &&
+            Number((booking as any).advance_amount || 0) > 0
+        ) {
+            throw new BadRequestError('Advance part-payment is pending before assigning a partner');
         }
 
         // Permission Check: If it's a BP booking, only BP owner or Admin can assign

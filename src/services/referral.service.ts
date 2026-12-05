@@ -490,11 +490,14 @@ export class ReferralService {
 
         const balanceBefore = wallet.balance;
         const balanceAfter = balanceBefore + amount;
+        const isPartnerUser = user.role === 'SERVICE_PARTNER' || user.role === 'BUSINESS_PARTNER';
 
         await prisma.$transaction([
             prisma.wallet.update({
                 where: { id: wallet.id },
-                data: { balance: balanceAfter }
+                data: isPartnerUser
+                    ? { balance: balanceAfter, withdrawable_balance: { increment: amount } }
+                    : { balance: balanceAfter, promo_balance: { increment: amount } }
             }),
             prisma.transaction.create({
                 data: {
@@ -504,7 +507,8 @@ export class ReferralService {
                     amount,
                     balance_before: balanceBefore,
                     balance_after: balanceAfter,
-                    description
+                    description,
+                    metadata: { bucket: isPartnerUser ? 'withdrawable_balance' : 'promo_balance' } as any
                 }
             })
         ]);

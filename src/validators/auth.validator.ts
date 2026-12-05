@@ -66,6 +66,10 @@ export const loginValidator = [
         .trim(),
     body('password')
         .optional(),
+    body('role')
+        .optional()
+        .isIn(['CUSTOMER', 'SERVICE_PARTNER', 'BUSINESS_PARTNER'])
+        .withMessage('Invalid role'),
 ];
 
 export const verifyEmailValidator = [

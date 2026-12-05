@@ -25,6 +25,7 @@ router.post('/', addressController.createAddress);
  * @desc Update an existing saved address
  */
 router.patch('/:id', addressController.updateAddress);
+router.put('/:id', addressController.updateAddress);
 
 /**
  * @route DELETE /api/v1/addresses/:id

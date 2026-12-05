@@ -202,7 +202,9 @@ export class AuthService {
         });
     }
 
-    async login(identifier: string, password?: string) {
+    async login(identifier: string, password?: string, expectedRole?: string) {
+        const isPartnerExpected = expectedRole === 'SERVICE_PARTNER' || expectedRole === 'BUSINESS_PARTNER';
+
         // Find user by email or normalized phone number
         let user = await this.findUserByIdentifier(identifier);
 
@@ -210,6 +212,10 @@ export class AuthService {
             console.log(`[AUTH DEBUG] User not found for identifier: ${identifier}`);
             if (password) {
                 throw new UnauthorizedError('Invalid credentials');
+            }
+
+            if (isPartnerExpected) {
+                throw new UnauthorizedError('Partner account not found. Please sign up first.');
             }
 
             // In OTP login mode without password, if input is a valid 10+ digit phone, auto-create customer account
@@ -237,6 +243,10 @@ export class AuthService {
 
         if (user.is_deleted) {
             throw new UnauthorizedError('This account has been deleted or deactivated.');
+        }
+
+        if (isPartnerExpected && (user.role === 'CUSTOMER' || (user.role as string) === 'CLIENT')) {
+            throw new UnauthorizedError('This mobile number or email belongs to a Customer account. Please log in with a Partner account.');
         }
 
         if (password) {

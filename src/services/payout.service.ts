@@ -116,7 +116,7 @@ export class PayoutService {
         const [requests, total] = await Promise.all([
             prisma.withdrawalRequest.findMany({
                 where,
-                include: { user: { select: { full_name: true, email: true, phone_number: true } } },
+                include: { user: { select: { full_name: true, email: true, phone_number: true, role: true } } },
                 skip,
                 take: Number(limit),
                 orderBy: { created_at: 'desc' }
@@ -197,10 +197,13 @@ export class PayoutService {
             } else if (status === 'COMPLETED') {
                 // Deduct from wallet permanently
                 const wallet = await tx.wallet.findUnique({ where: { user_id: request.user_id } });
+                const currentWithdrawable = (wallet as any)?.withdrawable_balance ?? wallet?.balance ?? 0;
+                const withdrawableDec = Math.min(request.amount, Math.max(0, currentWithdrawable));
                 const updated = await tx.wallet.update({
                     where: { user_id: request.user_id },
                     data: {
                         balance: { decrement: request.amount },
+                        withdrawable_balance: { decrement: withdrawableDec },
                         locked_balance: { decrement: request.amount },
                         pending_payout: { decrement: request.amount }
                     } as any
