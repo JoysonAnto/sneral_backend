@@ -1,4 +1,3 @@
-
 import { Router } from 'express';
 import { MessageController } from '../controllers/message.controller';
 import { authenticateToken } from '../middleware/auth.middleware';
@@ -15,36 +14,35 @@ router.use(authenticateToken);
 // Get all conversations
 router.get('/conversations', messageController.getConversations);
 
-// --- NEW SPEC ROUTES ---
-
 // [GET] /api/v1/messages/conversations/:id
-// Fetch history for a specific conversation (booking based)
 router.get('/conversations/:id', messageController.getConversationHistory);
 
+// [POST] /api/v1/messages/conversations/:id/read
+router.post('/conversations/:id/read', messageController.markConversationRead);
+
 // [POST] /api/v1/messages/conversations/:id/messages
-// Send a new message following the mobile app spec
 router.post(
     '/conversations/:id/messages',
     validate([
-        body('text').trim().notEmpty().withMessage('Message text is required'),
-        body('bookingId').notEmpty().withMessage('Booking ID is required')
+        body('text').optional().isString().trim(),
+        body('bookingId').optional().isString(),
     ]),
     messageController.sendSpecMessage
 );
 
 // [POST] /api/v1/messages/upload
-// Upload file attachment
 router.post(
     '/upload',
     chatUpload.single('file'),
     messageController.uploadAttachment
 );
 
-// --- LEGACY ROUTES (KEEPING FOR COMPATIBILITY) ---
+// Legacy route (strictly scoped to active booking)
 router.post(
     '/send/:id',
     validate([
         body('message').trim().notEmpty(),
+        body('bookingId').notEmpty().withMessage('bookingId is required'),
     ]),
     messageController.sendMessage
 );

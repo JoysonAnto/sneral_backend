@@ -33,6 +33,7 @@ import couponRoutes from './coupon.routes';
 import adminCouponRoutes from './admin-coupon.routes';
 import referralRoutes from './referral.routes';
 import supportChatRoutes from './support-chat.routes';
+import callRoutes from './call.routes';
 
 
 const router = Router();
@@ -91,6 +92,7 @@ router.use('/tracking', locationTrackingRoutes);
 router.use('/notifications', notificationRoutes);
 router.use('/messages', messageRoutes);
 router.use('/support/chat', supportChatRoutes);
+router.use('/calls', callRoutes);
 
 // 7. ADMIN & ROLES
 router.use('/admin', adminRoutes);

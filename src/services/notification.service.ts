@@ -176,22 +176,26 @@ export class NotificationService {
      * Called by the mobile app after login to register / refresh the FCM device token.
      * A user can have only one active token at a time (last-device wins).
      */
-    async updateFcmToken(userId: string, fcmToken: string) {
+    async updateFcmToken(userId: string, fcmToken: string, deviceType?: string, voipToken?: string) {
         await prisma.user.update({
             where: { id: userId },
-            data: { fcm_token: fcmToken },
+            data: {
+                fcm_token: fcmToken,
+                ...(deviceType ? { device_type: deviceType.toUpperCase() } : {}),
+                ...(voipToken !== undefined ? { voip_token: voipToken || null } : {}),
+            } as any,
         });
-        logger.info(`[FCM] Token registered for user ${userId}`);
+        logger.info(`[FCM] Token registered for user ${userId} (${deviceType || 'UNKNOWN'})`);
         return { message: 'Device token registered successfully' };
     }
 
     /**
-     * Remove the FCM token (e.g., on logout).
+     * Remove the FCM & VoIP tokens (e.g., on logout).
      */
     async removeFcmToken(userId: string) {
         await prisma.user.update({
             where: { id: userId },
-            data: { fcm_token: null },
+            data: { fcm_token: null, voip_token: null } as any,
         });
         logger.info(`[FCM] Token removed for user ${userId}`);
         return { message: 'Device token removed' };

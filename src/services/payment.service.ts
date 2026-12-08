@@ -24,6 +24,70 @@ interface CreatePaymentData {
 }
 
 export class PaymentService {
+    private async recalculateAndUpdateBookingPayment(
+        tx: any,
+        bookingId: string,
+        bookingTotalAmount: number
+    ): Promise<{ isFullyPaid: boolean; totalBasePaid: number; remainingAmount: number }> {
+        const completedPayments = await tx.payment.findMany({
+            where: {
+                booking_id: bookingId,
+                payment_status: 'COMPLETED',
+            },
+        });
+        const totalBasePaid = completedPayments.reduce((sum: number, p: any) => {
+            const gResp = p.gateway_response as any;
+            const baseAmt = (gResp && typeof gResp.base_amount === 'number') ? gResp.base_amount : p.amount;
+            return sum + baseAmt;
+        }, 0);
+        const totalAmount = Number(bookingTotalAmount || 0);
+        const isFullyPaid = totalBasePaid >= Math.max(0, totalAmount - 0.5);
+        const remainingAmount = isFullyPaid
+            ? 0
+            : Math.max(0, Number((totalAmount - totalBasePaid).toFixed(2)));
+
+        await tx.booking.update({
+            where: { id: bookingId },
+            data: {
+                payment_status: isFullyPaid ? 'COMPLETED' : 'PARTIAL',
+                remaining_amount: remainingAmount,
+            },
+        });
+
+        return { isFullyPaid, totalBasePaid, remainingAmount };
+    }
+
+    private async broadcastBookingPaymentUpdate(bookingId: string) {
+        try {
+            const updated = await prisma.booking.findUnique({
+                where: { id: bookingId },
+                include: { partner: true },
+            });
+            if (!updated) return;
+            const { getIO } = await import('../socket/socket.server');
+            const io = getIO();
+            const payload = {
+                id: updated.id,
+                bookingId: updated.id,
+                status: updated.status,
+                paymentStatus: updated.payment_status,
+                payment_status: updated.payment_status,
+                paymentMethod: updated.payment_method,
+                payment_method: updated.payment_method,
+                totalAmount: updated.total_amount,
+                total_amount: updated.total_amount,
+                remainingAmount: updated.remaining_amount,
+                remaining_amount: updated.remaining_amount,
+            };
+            io.of('/customer').to(updated.customer_id).emit('booking:update', payload);
+            if (updated.partner?.user_id) {
+                io.of('/partner').to(updated.partner.user_id).emit('booking:update', payload);
+            }
+        } catch (err) {
+            console.warn(`Failed to broadcast payment update for booking ${bookingId}:`, err);
+        }
+    }
+
     async createPayment(userId: string, data: CreatePaymentData) {
         // Verify booking exists and belongs to user
         const booking = await prisma.booking.findUnique({
@@ -81,27 +145,12 @@ export class PaymentService {
                 },
             });
 
-            // Get all completed payments for this booking to calculate isFullyPaid
-            const completedPayments = await prisma.payment.findMany({
-                where: {
-                    booking_id: data.bookingId,
-                    payment_status: 'COMPLETED',
-                }
-            });
-            const totalBasePaid = completedPayments.reduce((sum: number, p: any) => {
-                const gResp = p.gateway_response as any;
-                const baseAmt = (gResp && typeof gResp.base_amount === 'number') ? gResp.base_amount : p.amount;
-                return sum + baseAmt;
-            }, 0);
-            const isFullyPaid = totalBasePaid >= (booking as any).total_amount;
-
-            // Update booking payment status
-            await prisma.booking.update({
-                where: { id: data.bookingId },
-                data: {
-                    payment_status: isFullyPaid ? 'COMPLETED' : 'PARTIAL',
-                },
-            });
+            await this.recalculateAndUpdateBookingPayment(
+                prisma,
+                data.bookingId,
+                Number((booking as any).total_amount || 0)
+            );
+            await this.broadcastBookingPaymentUpdate(data.bookingId);
 
             // Confirm coupon redemption if applicable
             try {
@@ -293,27 +342,11 @@ export class PaymentService {
                 },
             });
 
-            // Get all completed payments for this booking to calculate isFullyPaid
-            const completedPayments = await tx.payment.findMany({
-                where: {
-                    booking_id: payment.booking_id,
-                    payment_status: 'COMPLETED',
-                }
-            });
-            const totalBasePaid = completedPayments.reduce((sum: number, p: any) => {
-                const gResp = p.gateway_response as any;
-                const baseAmt = (gResp && typeof gResp.base_amount === 'number') ? gResp.base_amount : p.amount;
-                return sum + baseAmt;
-            }, 0);
-            const isFullyPaid = totalBasePaid >= (payment.booking as any).total_amount;
-
-            // Update booking
-            await tx.booking.update({
-                where: { id: payment.booking_id },
-                data: {
-                    payment_status: isFullyPaid ? 'COMPLETED' : 'PARTIAL',
-                },
-            });
+            await this.recalculateAndUpdateBookingPayment(
+                tx,
+                payment.booking_id,
+                Number((payment.booking as any).total_amount || 0)
+            );
 
             // Calculate base amount for transaction record
             const gResp = updatedPayment.gateway_response as any;
@@ -364,6 +397,8 @@ export class PaymentService {
             }
         }
 
+        await this.broadcastBookingPaymentUpdate(payment.booking_id);
+
         return {
             status: 'COMPLETED',
             paymentId,
@@ -408,27 +443,11 @@ export class PaymentService {
                     },
                 });
 
-                // Get all completed payments for this booking to calculate isFullyPaid
-                const completedPayments = await tx.payment.findMany({
-                    where: {
-                        booking_id: payment.booking_id,
-                        payment_status: 'COMPLETED',
-                    }
-                });
-                const totalBasePaid = completedPayments.reduce((sum: number, p: any) => {
-                    const gResp = p.gateway_response as any;
-                    const baseAmt = (gResp && typeof gResp.base_amount === 'number') ? gResp.base_amount : p.amount;
-                    return sum + baseAmt;
-                }, 0);
-                const isFullyPaid = totalBasePaid >= (payment.booking as any).total_amount;
-
-                // Update booking
-                await tx.booking.update({
-                    where: { id: payment.booking_id },
-                    data: {
-                        payment_status: isFullyPaid ? 'COMPLETED' : 'PARTIAL',
-                    },
-                });
+                await this.recalculateAndUpdateBookingPayment(
+                    tx,
+                    payment.booking_id,
+                    Number((payment.booking as any).total_amount || 0)
+                );
 
                 const gResp = updatedPayment.gateway_response as any;
                 const baseAmount = (gResp && typeof gResp.base_amount === 'number') ? gResp.base_amount : payment.amount;
@@ -477,6 +496,8 @@ export class PaymentService {
                     console.error(`Failed confirming booking after Cashfree payment ${payment.booking_id}:`, confirmErr);
                 }
             }
+
+            await this.broadcastBookingPaymentUpdate(payment.booking_id);
 
             return {
                 status: 'COMPLETED',

@@ -1,8 +1,8 @@
-
 import { Request, Response, NextFunction } from 'express';
 import { MessageService } from '../services/message.service';
 import { successResponse } from '../utils/response';
-import prisma from '../config/database';
+import { verifyBookingCommunicationAccess } from '../services/communication-auth.service';
+import { BadRequestError } from '../utils/errors';
 
 export class MessageController {
     private messageService: MessageService;
@@ -40,40 +40,20 @@ export class MessageController {
     };
 
     // [GET] /api/v1/messages/conversations/:id
-    // New Spec: id is likely the bookingId (context of conversation)
     getConversationHistory = async (req: Request, res: Response, next: NextFunction) => {
         try {
             const bookingId = req.params.id;
             const userId = req.user!.userId;
             const userRole = req.user!.role;
 
-            // Verify access to this booking
-            const booking = await prisma.booking.findUnique({
-                where: { id: bookingId },
-                include: { partner: true }
+            const ctx = await verifyBookingCommunicationAccess({
+                bookingId,
+                actorUserId: userId,
+                actorRole: userRole,
+                requireActiveBooking: false,
             });
 
-            if (!booking) {
-                return res.status(404).json({ message: 'Booking not found' });
-            }
-
-            const isCustomer = booking.customer_id === userId;
-            const isPartner = booking.partner?.user_id === userId;
-            const isAdmin = userRole === 'ADMIN' || userRole === 'SUPER_ADMIN';
-
-            // Business Partner check
-            let isBusinessPartner = false;
-            if (userRole === 'BUSINESS_PARTNER') {
-                const bp = await prisma.businessPartner.findUnique({
-                    where: { user_id: userId }
-                });
-                isBusinessPartner = bp?.id === booking.business_partner_id;
-            }
-
-            if (!isCustomer && !isPartner && !isAdmin && !isBusinessPartner) {
-                return res.status(403).json({ message: 'You do not have permission to view this conversation' });
-            }
-
+            await this.messageService.markConversationRead(bookingId, userId, ctx.peerUserId);
             const messages = await this.messageService.getConversationHistory(bookingId);
             return res.json(successResponse(messages, 'History retrieved successfully'));
         } catch (error) {
@@ -81,78 +61,87 @@ export class MessageController {
         }
     };
 
+    // [POST] /api/v1/messages/conversations/:id/read
+    markConversationRead = async (req: Request, res: Response, next: NextFunction) => {
+        try {
+            const bookingId = req.params.id;
+            const userId = req.user!.userId;
+            const userRole = req.user!.role;
+
+            const ctx = await verifyBookingCommunicationAccess({
+                bookingId,
+                actorUserId: userId,
+                actorRole: userRole,
+                requireActiveBooking: false,
+            });
+
+            const result = await this.messageService.markConversationRead(bookingId, userId, ctx.peerUserId);
+            return res.json(successResponse(result, 'Conversation marked as read'));
+        } catch (error) {
+            return next(error);
+        }
+    };
+
     // [POST] /api/v1/messages/conversations/:id/messages
-    // Payload: { text: string, bookingId: string }
     sendSpecMessage = async (req: Request, res: Response, next: NextFunction) => {
         try {
-            const { text, bookingId } = req.body;
+            const {
+                text,
+                bookingId,
+                contentType,
+                content_type,
+                fileUrl,
+                file_url,
+                audioUrl,
+                audio_url,
+                durationSeconds,
+                duration_seconds,
+                location,
+            } = req.body;
+
             const conversationId = bookingId || req.params.id;
             const userId = req.user!.userId;
             const userRole = req.user!.role;
 
-            // Find receiver (the other party in the booking)
-            const booking = await prisma.booking.findUnique({
-                where: { id: conversationId },
-                select: { customer_id: true, partner_id: true, business_partner_id: true }
+            const ctx = await verifyBookingCommunicationAccess({
+                bookingId: conversationId,
+                actorUserId: userId,
+                actorRole: userRole,
+                requireActiveBooking: true,
             });
 
-            if (!booking) {
-                console.warn(`Message attempt for non-existent booking: ${conversationId}`);
-                return res.status(404).json({ message: 'Booking not found' });
-            }
-            // console.log(booking);
-            let receiverId: string | null = null;
+            const resolvedFileUrl = fileUrl || file_url || audioUrl || audio_url || undefined;
+            const resolvedDuration = durationSeconds ?? duration_seconds ?? undefined;
+            const resolvedContentType =
+                contentType ||
+                content_type ||
+                (location ? 'location' : resolvedFileUrl && (audioUrl || audio_url) ? 'voice' : 'text');
 
-            if (userRole === 'CUSTOMER') {
-                // Verify this is the customer who booked
-                if (booking.customer_id !== userId) {
-                    return res.status(403).json({ message: 'You are not the customer for this booking' });
+            let resolvedText = String(text || '').trim();
+            if (!resolvedText && location) {
+                resolvedText = `$$LOCATION:${JSON.stringify(location)}`;
+            } else if (!resolvedText && resolvedFileUrl) {
+                if (resolvedContentType === 'voice' || resolvedContentType === 'audio') {
+                    resolvedText = `$$AUDIO:${JSON.stringify({ audioUrl: resolvedFileUrl, duration: resolvedDuration })}`;
+                } else if (resolvedContentType === 'image') {
+                    resolvedText = `$$IMAGE:${JSON.stringify({ imageUrl: resolvedFileUrl })}`;
+                } else {
+                    resolvedText = 'Sent an attachment';
                 }
-
-                // booking.partner_id is a ServicePartner.id — resolve to User.id
-                if (!booking.partner_id) {
-                    return res.status(400).json({ message: 'No partner assigned to this booking yet' });
-                }
-                const servicePartner = await prisma.servicePartner.findUnique({
-                    where: { id: booking.partner_id },
-                    select: { user_id: true }
-                });
-                receiverId = servicePartner?.user_id ?? null;
-            } else if (userRole === 'SERVICE_PARTNER') {
-                // Verify this is the partner assigned to the booking
-                const servicePartner = await prisma.servicePartner.findUnique({
-                    where: { user_id: userId },
-                    select: { id: true }
-                });
-
-                if (!servicePartner || servicePartner.id !== booking.partner_id) {
-                    return res.status(403).json({ message: 'You are not the assigned partner for this booking' });
-                }
-                console.log(servicePartner);
-                receiverId = booking.customer_id;
-            } else if (userRole === 'BUSINESS_PARTNER' || userRole === 'ADMIN' || userRole === 'SUPER_ADMIN') {
-                // Business Partner can message customer if it's their booking
-                if (userRole === 'BUSINESS_PARTNER') {
-                    const bp = await prisma.businessPartner.findUnique({
-                        where: { user_id: userId },
-                        select: { id: true }
-                    });
-                    if (!bp || bp.id !== booking.business_partner_id) {
-                        return res.status(403).json({ message: 'You are not the business partner for this booking' });
-                    }
-                }
-                receiverId = booking.customer_id;
             }
 
-            if (!receiverId) {
-                return res.status(400).json({ message: 'No participant to receive the message' });
+            if (!resolvedText) {
+                throw new BadRequestError('Message text or attachment is required');
             }
 
             const message = await this.messageService.sendMessage(
                 userId,
-                receiverId,
-                text,
-                conversationId
+                ctx.peerUserId,
+                resolvedText,
+                conversationId,
+                resolvedContentType,
+                resolvedFileUrl,
+                resolvedDuration !== undefined ? Number(resolvedDuration) : undefined
             );
 
             return res.status(201).json(successResponse(message, 'Message sent successfully'));
@@ -161,13 +150,26 @@ export class MessageController {
         }
     };
 
+    // Legacy send endpoint restricted strictly to active booking participants
     sendMessage = async (req: Request, res: Response, next: NextFunction) => {
         try {
+            const bookingId = req.body.bookingId || req.body.booking_id;
+            if (!bookingId) {
+                throw new BadRequestError('bookingId is required to message a user');
+            }
+
+            const ctx = await verifyBookingCommunicationAccess({
+                bookingId,
+                actorUserId: req.user!.userId,
+                actorRole: req.user!.role,
+                requireActiveBooking: true,
+            });
+
             const message = await this.messageService.sendMessage(
                 req.user!.userId,
-                req.params.id, // recipientId in this old method
+                ctx.peerUserId,
                 req.body.message,
-                req.body.bookingId
+                bookingId
             );
             return res.status(201).json(successResponse(message, 'Message sent successfully'));
         } catch (error) {
@@ -178,22 +180,36 @@ export class MessageController {
     // [POST] /api/v1/messages/upload
     uploadAttachment = async (req: Request, res: Response, next: NextFunction) => {
         try {
-            const { bookingId, recipientId, type } = req.body;
+            const { bookingId, type } = req.body;
             const file = req.file;
 
+            if (!bookingId) {
+                throw new BadRequestError('bookingId is required for chat uploads');
+            }
             if (!file) {
                 return res.status(400).json({ message: 'No file uploaded' });
             }
 
-            // Cloudinary URL should be in req.file.path if using cloudinary storage with multer
+            const ctx = await verifyBookingCommunicationAccess({
+                bookingId,
+                actorUserId: req.user!.userId,
+                actorRole: req.user!.role,
+                requireActiveBooking: true,
+            });
+
             const fileUrl = (file as any).path || (file as any).secure_url || `/uploads/chat/${file.filename}`;
+            const resolvedType = type || (file.mimetype?.startsWith('image/') ? 'image' : 'file');
+            const contentText =
+                resolvedType === 'image'
+                    ? `$$IMAGE:${JSON.stringify({ imageUrl: fileUrl })}`
+                    : `Sent a ${resolvedType}`;
 
             const message = await this.messageService.sendMessage(
                 req.user!.userId,
-                recipientId,
-                `Sent a ${type || 'file'}`,
+                ctx.peerUserId,
+                contentText,
                 bookingId,
-                type || 'image',
+                resolvedType,
                 fileUrl
             );
 

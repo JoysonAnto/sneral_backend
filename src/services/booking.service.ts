@@ -1090,7 +1090,23 @@ export class BookingService {
                 updatedAt: b.updated_at,
                 isScheduled: b.is_scheduled,
                 bookingType: b.booking_type === 'SCHEDULED' ? 'scheduled' : 'instant',
-                scheduledDateTime: b.scheduled_date_time
+                scheduledDateTime: b.scheduled_date_time,
+                paymentStatus: b.payment_status,
+                payment_status: b.payment_status,
+                paymentMethod: b.payment_method,
+                payment_method: b.payment_method,
+                totalAmount: b.total_amount,
+                total_amount: b.total_amount,
+                advanceAmount: b.advance_amount,
+                advance_amount: b.advance_amount,
+                remainingAmount: b.remaining_amount,
+                remaining_amount: b.remaining_amount,
+                materialCost: b.material_cost,
+                material_cost: b.material_cost,
+                startOtp: b.start_otp,
+                start_otp: b.start_otp,
+                completionOtp: b.completion_otp,
+                completion_otp: b.completion_otp,
             };
 
             // Notify Customer
@@ -1744,51 +1760,162 @@ export class BookingService {
     }
 
     /**
-     * Generate OTP for service start verification
+     * Generate OTP for service start verification (idempotent unless regenerate=true)
      */
-    async generateStartOTP(bookingId: string): Promise<string> {
-        const otp = generateOTP(4); // Reverted to 4-digit PIN
+    async generateStartOTP(bookingId: string, regenerate = false): Promise<string> {
+        const existing = await prisma.booking.findUnique({
+            where: { id: bookingId },
+            include: {
+                customer: true,
+                partner: { include: { user: true } },
+            },
+        });
+
+        if (!existing) {
+            throw new NotFoundError('Booking not found');
+        }
+
+        if (existing.start_otp && !regenerate) {
+            this.broadcastBookingUpdate(existing);
+            return existing.start_otp;
+        }
+
+        const otp = generateOTP(4);
 
         const booking = await prisma.booking.update({
             where: { id: bookingId },
             data: { start_otp: otp } as any,
-            include: { customer: true }
+            include: {
+                customer: true,
+                partner: { include: { user: true } },
+            },
         });
 
+        this.broadcastBookingUpdate(booking);
+
         if (booking.customer?.email) {
-            await this.emailService.sendStartOTPEmail(
-                booking.customer.email,
-                otp,
-                booking.booking_number,
-                booking.customer.full_name
-            );
+            try {
+                await this.emailService.sendStartOTPEmail(
+                    booking.customer.email,
+                    otp,
+                    booking.booking_number,
+                    booking.customer.full_name
+                );
+            } catch (emailErr) {
+                logger.warn(`Failed to send start OTP email for booking ${bookingId}:`, emailErr);
+            }
         }
 
         return otp;
     }
 
     /**
-     * Generate OTP for service completion verification
+     * Generate OTP for service completion verification (idempotent unless regenerate=true)
      */
-    async generateCompletionOTP(bookingId: string): Promise<string> {
-        const otp = generateOTP(4); // Reverted to 4-digit OTP
+    async generateCompletionOTP(bookingId: string, regenerate = false): Promise<string> {
+        const existing = await prisma.booking.findUnique({
+            where: { id: bookingId },
+            include: {
+                customer: true,
+                partner: { include: { user: true } },
+            },
+        });
+
+        if (!existing) {
+            throw new NotFoundError('Booking not found');
+        }
+
+        if (existing.completion_otp && !regenerate) {
+            this.broadcastBookingUpdate(existing);
+            return existing.completion_otp;
+        }
+
+        const otp = generateOTP(4);
 
         const booking = await prisma.booking.update({
             where: { id: bookingId },
             data: { completion_otp: otp },
-            include: { customer: true }
+            include: {
+                customer: true,
+                partner: { include: { user: true } },
+            },
         });
 
+        this.broadcastBookingUpdate(booking);
+
         if (booking.customer?.email) {
-            await this.emailService.sendCompletionOTPEmail(
-                booking.customer.email,
-                otp,
-                booking.booking_number,
-                booking.customer.full_name
-            );
+            try {
+                await this.emailService.sendCompletionOTPEmail(
+                    booking.customer.email,
+                    otp,
+                    booking.booking_number,
+                    booking.customer.full_name
+                );
+            } catch (emailErr) {
+                logger.warn(`Failed to send completion OTP email for booking ${bookingId}:`, emailErr);
+            }
         }
 
         return otp;
+    }
+
+    /**
+     * Update the customer's payment method for the remaining balance
+     */
+    async setFinalPaymentMethod(bookingId: string, userId: string, method: string) {
+        const booking = await prisma.booking.findUnique({
+            where: { id: bookingId },
+            include: {
+                customer: true,
+                partner: { include: { user: true } },
+            },
+        });
+
+        if (!booking) {
+            throw new NotFoundError('Booking not found');
+        }
+
+        const isCustomer = booking.customer_id === userId;
+        const isPartner = booking.partner?.user_id === userId;
+        if (!isCustomer && !isPartner) {
+            throw new UnauthorizedError('Unauthorized to update payment method for this booking');
+        }
+
+        if (booking.status === 'COMPLETED' || booking.status === 'CANCELLED') {
+            throw new BadRequestError('Cannot update payment method for a closed booking');
+        }
+
+        if (booking.payment_status === 'COMPLETED') {
+            return booking;
+        }
+
+        const rawMethod = (method || '').toUpperCase().trim();
+        let normalizedMethod: 'CASH' | 'WALLET' | 'UPI' = 'UPI';
+        if (rawMethod === 'CASH') normalizedMethod = 'CASH';
+        else if (rawMethod === 'WALLET') normalizedMethod = 'WALLET';
+        else if (['ONLINE', 'CASHFREE', 'RAZORPAY', 'UPI', 'CARD'].includes(rawMethod)) normalizedMethod = 'UPI';
+        else throw new BadRequestError('Unsupported payment method');
+
+        const updated = await prisma.booking.update({
+            where: { id: bookingId },
+            data: {
+                payment_method: normalizedMethod as any,
+                status_history: {
+                    create: {
+                        status: booking.status,
+                        changed_by: userId,
+                        notes: `Final payment method set to ${normalizedMethod}`,
+                    },
+                },
+            },
+            include: {
+                customer: true,
+                partner: { include: { user: true } },
+            },
+        });
+
+        this.broadcastBookingUpdate(updated);
+        return updated;
     }
 
     /**
@@ -1820,14 +1947,39 @@ export class BookingService {
         }
 
         // Verify OTP
-        if (booking.completion_otp !== otp) {
+        const submittedOtp = String(otp || '').trim();
+        if (!submittedOtp || booking.completion_otp !== submittedOtp) {
             throw new BadRequestError('Invalid OTP. Please ask the customer for the correct code.');
         }
 
-        // Enforce online payment completion if payment_method is online
-        if (booking.payment_method && booking.payment_method !== 'CASH' && booking.payment_method !== 'WALLET') {
-            if (booking.payment_status !== 'COMPLETED') {
+        // Enforce online/wallet payment completion for all non-CASH bookings
+        if (booking.payment_method !== 'CASH') {
+            const completedPayments = await prisma.payment.findMany({
+                where: {
+                    booking_id: bookingId,
+                    payment_status: 'COMPLETED',
+                },
+            });
+            const totalBasePaid = completedPayments.reduce((sum: number, p: any) => {
+                const gResp = p.gateway_response as any;
+                const baseAmt = (gResp && typeof gResp.base_amount === 'number') ? gResp.base_amount : p.amount;
+                return sum + baseAmt;
+            }, 0);
+            const expectedTotal = Number((booking as any).total_amount || 0);
+            const isSettledByAmount = totalBasePaid >= Math.max(0, expectedTotal - 0.5);
+
+            if (booking.payment_status !== 'COMPLETED' && !isSettledByAmount) {
                 throw new BadRequestError('Online payment is pending. Please ask the customer to complete payment before verifying OTP.');
+            }
+
+            if (booking.payment_status !== 'COMPLETED' && isSettledByAmount) {
+                await prisma.booking.update({
+                    where: { id: bookingId },
+                    data: {
+                        payment_status: 'COMPLETED',
+                        remaining_amount: 0,
+                    },
+                });
             }
         }
 
@@ -1840,15 +1992,17 @@ export class BookingService {
             throw new BadRequestError('Please upload after-service photos first');
         }
 
-        // Update service notes if provided
-        if (serviceNotes) {
-            await prisma.booking.update({
-                where: { id: bookingId },
-                data: { service_notes: serviceNotes },
-            });
-        }
+        // Clear completion OTP and save service notes before completing
+        await prisma.booking.update({
+            where: { id: bookingId },
+            data: {
+                completion_otp: null,
+                start_otp: null,
+                ...(serviceNotes ? { service_notes: serviceNotes } : {}),
+            } as any,
+        });
 
-        // Now complete the booking (existing logic)
+        // Now complete the booking
         return await this.completeBooking(bookingId, partnerId);
     }
 
@@ -2242,8 +2396,21 @@ export class BookingService {
             logger.info(`Booking ${booking.booking_number} completed with overtime: ${overtimeMinutes} mins. Charge: ${overtimeCharge}`);
         }
 
-        // Update booking with duration and overtime info
-        const remainingAmount = finalTotalAmount - (booking.advance_amount || 0);
+        // Calculate unpaid balance from actual completed payments (not just advance_amount)
+        const completedPayments = await prisma.payment.findMany({
+            where: {
+                booking_id: bookingId,
+                payment_status: 'COMPLETED',
+            },
+        });
+        const totalBasePaid = completedPayments.reduce((sum: number, p: any) => {
+            const gResp = p.gateway_response as any;
+            const baseAmt = (gResp && typeof gResp.base_amount === 'number') ? gResp.base_amount : p.amount;
+            return sum + baseAmt;
+        }, 0);
+        const rawUnpaid = Math.max(0, Number((finalTotalAmount - totalBasePaid).toFixed(2)));
+        const unpaidRemaining = (booking.payment_status === 'COMPLETED' || rawUnpaid <= 0.5) ? 0 : rawUnpaid;
+        const isCashSettlement = !booking.payment_method || booking.payment_method === 'CASH';
 
         await prisma.booking.update({
             where: { id: bookingId },
@@ -2251,19 +2418,21 @@ export class BookingService {
                 actual_duration: actualDurationMinutes,
                 overtime_charge: overtimeCharge,
                 total_amount: finalTotalAmount,
-                remaining_amount: remainingAmount
+                remaining_amount: isCashSettlement ? 0 : unpaidRemaining,
+                completion_otp: null,
+                start_otp: null,
             } as any
         });
 
-        // Record Cash Payment if payment method is CASH or unspecified (defaults to cash for in-hand completion)
-        if (!booking.payment_method || booking.payment_method === 'CASH') {
-            if (remainingAmount > 0) {
-                // Create payment record
+        // Record Cash Payment if payment method is CASH or unspecified
+        if (isCashSettlement) {
+            if (unpaidRemaining > 0) {
+                // Create payment record strictly for the unpaid remaining balance
                 await prisma.payment.create({
                     data: {
                         booking_id: bookingId,
                         user_id: booking.customer_id,
-                        amount: remainingAmount,
+                        amount: unpaidRemaining,
                         payment_method: 'CASH',
                         payment_status: 'COMPLETED',
                         paid_at: new Date(),
@@ -2277,7 +2446,7 @@ export class BookingService {
                         user_id: booking.customer_id,
                         booking_id: bookingId,
                         type: 'BOOKING_PAYMENT',
-                        amount: remainingAmount,
+                        amount: unpaidRemaining,
                         description: `Cash payment for remaining balance of booking #${booking.booking_number}`,
                         balance_before: 0,
                         balance_after: 0,
@@ -2292,7 +2461,8 @@ export class BookingService {
                 where: { id: bookingId },
                 data: {
                     payment_status: 'COMPLETED',
-                    payment_method: 'CASH'
+                    payment_method: 'CASH',
+                    remaining_amount: 0,
                 }
             });
         }

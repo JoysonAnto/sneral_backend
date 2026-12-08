@@ -48,6 +48,7 @@ export const initializeSocket = (server: HTTPServer) => {
     io.of('/customer').on('connection', (socket: any) => {
         logger.info(`Customer namespace - User ${socket.userId} connected`);
         socket.join(socket.userId); // Add simple userId room
+        socket.join(`user:${socket.userId}`);
         socket.join(`customer:${socket.userId}`);
 
         socket.on('disconnect', (reason: string) => {
@@ -58,6 +59,7 @@ export const initializeSocket = (server: HTTPServer) => {
     io.of('/partner').on('connection', (socket: any) => {
         logger.info(`Partner namespace - User ${socket.userId} connected`);
         socket.join(socket.userId); // Add simple userId room
+        socket.join(`user:${socket.userId}`);
         socket.join(`partner:${socket.userId}`);
 
         // Notify admins that a partner is online
@@ -81,6 +83,7 @@ export const initializeSocket = (server: HTTPServer) => {
         logger.info(`Admin namespace - User ${socket.userId} connected`);
         socket.join('admin');
         socket.join(socket.userId); // Add simple userId room
+        socket.join(`user:${socket.userId}`);
         socket.join(`admin:${socket.userId}`);
 
         // Send real-time stats on connection

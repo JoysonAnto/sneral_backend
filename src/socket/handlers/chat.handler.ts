@@ -1,118 +1,330 @@
-
+import crypto from 'crypto';
 import { Server as SocketIOServer } from 'socket.io';
 import prisma from '../../config/database';
 import logger from '../../utils/logger';
+import { verifyBookingCommunicationAccess } from '../../services/communication-auth.service';
+import { fcmService } from '../../services/fcm.service';
+
+interface ActiveCallSession {
+    callId: string;
+    conversationId: string;
+    callerId: string;
+    callerName: string;
+    calleeId: string;
+    callType: 'audio' | 'video';
+    status: 'ringing' | 'connected';
+    timeout?: NodeJS.Timeout;
+}
+
+const CALL_RING_TIMEOUT_MS = 35000;
+const activeCallsByConversation = new Map<string, ActiveCallSession>();
+const activeCallByUser = new Map<string, string>(); // userId -> conversationId
+
+const clearCallSession = (conversationId: string) => {
+    const existing = activeCallsByConversation.get(conversationId);
+    if (!existing) return;
+    if (existing.timeout) {
+        clearTimeout(existing.timeout);
+    }
+    activeCallsByConversation.delete(conversationId);
+    if (activeCallByUser.get(existing.callerId) === conversationId) {
+        activeCallByUser.delete(existing.callerId);
+    }
+    if (activeCallByUser.get(existing.calleeId) === conversationId) {
+        activeCallByUser.delete(existing.calleeId);
+    }
+};
 
 export const setupChatHandlers = (io: SocketIOServer) => {
     const namespaces = ['/customer', '/partner', '/admin'];
+
+    const emitToUser = (targetUserId: string, eventName: string, payload: any) => {
+        namespaces.forEach((ns) => {
+            io.of(ns).to(`user:${targetUserId}`).emit(eventName, payload);
+        });
+    };
+
+    const resolveConversationId = (data: any): string =>
+        String(data?.conversationId || data?.bookingId || '').trim();
 
     namespaces.forEach((namespace) => {
         const nsp = io.of(namespace);
 
         nsp.on('connection', (socket: any) => {
-            const userId = socket.userId;
+            const userId: string = socket.userId;
+            const userRole: string = socket.role;
 
-            // 🟢 chat:join - Join a conversation room (SPEC: booking_${conversationId})
-            socket.on('chat:join', async (data: { conversationId: string }) => {
+            // Join a booking conversation room (read allowed even for completed history)
+            socket.on('chat:join', async (data: { conversationId?: string; bookingId?: string }) => {
                 try {
-                    const booking = await prisma.booking.findUnique({
-                        where: { id: data.conversationId },
-                        include: { partner: true }
+                    const conversationId = resolveConversationId(data);
+                    await verifyBookingCommunicationAccess({
+                        bookingId: conversationId,
+                        actorUserId: userId,
+                        actorRole: userRole,
+                        requireActiveBooking: false,
                     });
 
-                    if (!booking) {
-                        return socket.emit('error', { message: 'Booking not found' });
-                    }
-
-                    const isCustomer = booking.customer_id === userId;
-                    const isPartner = booking.partner?.user_id === userId;
-                    const isAdmin = socket.role === 'ADMIN' || socket.role === 'SUPER_ADMIN';
-                    
-                    if (!isCustomer && !isPartner && !isAdmin) {
-                        return socket.emit('error', { message: 'You are not a participant in this booking' });
-                    }
-
-                    const roomName = `booking_${data.conversationId}`;
+                    const roomName = `booking_${conversationId}`;
                     socket.join(roomName);
                     logger.info(`User ${userId} joined room ${roomName}`);
-                } catch (error) {
-                    logger.error(`Error joining room: ${error}`);
-                    socket.emit('error', { message: 'Failed to join room' });
+                } catch (error: any) {
+                    logger.warn(`chat:join rejected for ${userId}: ${error?.message}`);
+                    socket.emit('error', { message: error?.message || 'Failed to join chat room' });
                 }
             });
 
-            // 🔴 chat:leave - Leave a conversation room
-            socket.on('chat:leave', (data: { conversationId: string }) => {
-                const roomName = `booking_${data.conversationId}`;
+            socket.on('chat:leave', (data: { conversationId?: string; bookingId?: string }) => {
+                const conversationId = resolveConversationId(data);
+                if (!conversationId) return;
+                const roomName = `booking_${conversationId}`;
                 socket.leave(roomName);
                 logger.info(`User ${userId} left room ${roomName}`);
             });
 
-            // ⌨️ chat:typing - Typing indicators
-            socket.on('chat:typing', async (data: { conversationId: string; isTyping: boolean }) => {
-                const roomName = `booking_${data.conversationId}`;
-                socket.to(roomName).emit('chat:typing', {
-                    conversationId: data.conversationId,
-                    isTyping: data.isTyping,
-                    userId: userId
-                });
+            // Typing indicators strictly scoped to booking participants & active bookings
+            socket.on('chat:typing', async (data: { conversationId?: string; bookingId?: string; isTyping: boolean }) => {
+                try {
+                    const conversationId = resolveConversationId(data);
+                    const ctx = await verifyBookingCommunicationAccess({
+                        bookingId: conversationId,
+                        actorUserId: userId,
+                        actorRole: userRole,
+                        requireActiveBooking: true,
+                    });
+
+                    const payload = {
+                        conversationId,
+                        isTyping: Boolean(data?.isTyping),
+                        userId,
+                    };
+                    const roomName = `booking_${conversationId}`;
+                    socket.to(roomName).emit('chat:typing', payload);
+                    emitToUser(ctx.peerUserId, 'chat:typing', payload);
+                } catch (error: any) {
+                    logger.warn(`chat:typing ignored for ${userId}: ${error?.message}`);
+                }
             });
 
-            // 📞 call:initiate - Start a call
-            socket.on('call:initiate', async (data: { recipientId: string; conversationId: string; type: 'audio' | 'video' }) => {
-                const targetRoom = `user:${data.recipientId}`;
-                
-                // Fetch caller name for call:incoming
-                const caller = await prisma.user.findUnique({
-                    where: { id: userId },
-                    select: { full_name: true }
-                });
+            // Start VoIP call scoped to an active booking
+            socket.on('call:initiate', async (data: { recipientId?: string; conversationId?: string; bookingId?: string; type?: 'audio' | 'video' }) => {
+                try {
+                    const conversationId = resolveConversationId(data);
+                    const callType: 'audio' | 'video' = data?.type === 'video' ? 'video' : 'audio';
+                    const ctx = await verifyBookingCommunicationAccess({
+                        bookingId: conversationId,
+                        actorUserId: userId,
+                        actorRole: userRole,
+                        requireActiveBooking: true,
+                    });
 
-                // Relay to the recipient's personal room across all namespaces
-                namespaces.forEach(ns => {
-                    io.of(ns).to(targetRoom).emit('call:incoming', {
+                    const peerUserId = ctx.peerUserId;
+
+                    // Reject if either caller or callee is already engaged in another call
+                    const calleeBusyConv = activeCallByUser.get(peerUserId);
+                    if (calleeBusyConv && calleeBusyConv !== conversationId) {
+                        socket.emit('call:response', {
+                            responderId: peerUserId,
+                            conversationId,
+                            response: 'busy',
+                        });
+                        return;
+                    }
+
+                    clearCallSession(conversationId);
+
+                    const caller = await prisma.user.findUnique({
+                        where: { id: userId },
+                        select: { full_name: true },
+                    });
+                    const callerName = caller?.full_name || 'Snearal User';
+                    const callId = crypto.randomUUID();
+
+                    const timeout = setTimeout(async () => {
+                        const current = activeCallsByConversation.get(conversationId);
+                        if (!current || current.callId !== callId || current.status !== 'ringing') {
+                            return;
+                        }
+                        clearCallSession(conversationId);
+                        emitToUser(callerIdCopy, 'call:response', {
+                            responderId: peerUserId,
+                            conversationId,
+                            callId,
+                            response: 'no-answer',
+                        });
+                        emitToUser(peerUserId, 'call:ended', {
+                            conversationId,
+                            callId,
+                            reason: 'no-answer',
+                        });
+                        fcmService.sendCallCancelledPush(peerUserId, {
+                            callId,
+                            conversationId,
+                            reason: 'no-answer',
+                        }).catch(() => {});
+                        fcmService.sendMissedCallPush(peerUserId, {
+                            callerId: callerIdCopy,
+                            callerName,
+                            conversationId,
+                            callType,
+                        }).catch(() => {});
+                    }, CALL_RING_TIMEOUT_MS);
+
+                    if (typeof timeout.unref === 'function') {
+                        timeout.unref();
+                    }
+
+                    const callerIdCopy = userId;
+                    activeCallsByConversation.set(conversationId, {
+                        callId,
+                        conversationId,
                         callerId: userId,
-                        callerName: caller?.full_name || 'Anonymous', // SPEC: include callerName
-                        conversationId: data.conversationId,
-                        type: data.type
+                        callerName,
+                        calleeId: peerUserId,
+                        callType,
+                        status: 'ringing',
+                        timeout,
                     });
-                });
-                logger.info(`Call initiated from ${userId} (${caller?.full_name}) to ${data.recipientId}`);
+                    activeCallByUser.set(userId, conversationId);
+                    activeCallByUser.set(peerUserId, conversationId);
+
+                    const incomingPayload = {
+                        callId,
+                        callerId: userId,
+                        callerName,
+                        conversationId,
+                        bookingId: conversationId,
+                        type: callType,
+                    };
+
+                    emitToUser(peerUserId, 'call:incoming', incomingPayload);
+
+                    // Trigger high-priority background/killed-app VoIP wake push
+                    fcmService.sendIncomingCallPush(peerUserId, {
+                        callId,
+                        callerId: userId,
+                        callerName,
+                        conversationId,
+                        callType,
+                    }).catch((err) => {
+                        logger.warn(`Incoming call FCM push failed for ${peerUserId}:`, err);
+                    });
+
+                    logger.info(`Call initiated (${callId}) from ${userId} to ${peerUserId} on booking ${conversationId}`);
+                } catch (error: any) {
+                    logger.warn(`call:initiate rejected for ${userId}: ${error?.message}`);
+                    socket.emit('call:ended', {
+                        conversationId: resolveConversationId(data),
+                        reason: error?.message || 'Call not permitted',
+                    });
+                    socket.emit('error', { message: error?.message || 'Unable to initiate call' });
+                }
             });
 
-            // 📞 call:respond - Accept/Reject/Busy
-            socket.on('call:respond', (data: { callerId: string; conversationId: string; response: 'accept' | 'reject' | 'busy' | 'no-answer' }) => {
-                const targetRoom = `user:${data.callerId}`;
-                namespaces.forEach(ns => {
-                    io.of(ns).to(targetRoom).emit('call:response', {
+            // Accept / Reject / Busy response
+            socket.on('call:respond', async (data: { callerId?: string; conversationId?: string; bookingId?: string; response: 'accept' | 'reject' | 'busy' | 'no-answer' }) => {
+                try {
+                    const conversationId = resolveConversationId(data);
+                    const ctx = await verifyBookingCommunicationAccess({
+                        bookingId: conversationId,
+                        actorUserId: userId,
+                        actorRole: userRole,
+                        requireActiveBooking: true,
+                    });
+
+                    const session = activeCallsByConversation.get(conversationId);
+                    const targetPeerId = session?.callerId || ctx.peerUserId;
+
+                    if (session?.timeout) {
+                        clearTimeout(session.timeout);
+                        session.timeout = undefined;
+                    }
+
+                    if (data.response === 'accept') {
+                        if (session) {
+                            session.status = 'connected';
+                        }
+                    } else {
+                        clearCallSession(conversationId);
+                    }
+
+                    emitToUser(targetPeerId, 'call:response', {
                         responderId: userId,
-                        conversationId: data.conversationId,
-                        response: data.response
+                        conversationId,
+                        callId: session?.callId,
+                        response: data.response,
                     });
-                });
+                } catch (error: any) {
+                    logger.warn(`call:respond rejected for ${userId}: ${error?.message}`);
+                    socket.emit('error', { message: error?.message || 'Unable to respond to call' });
+                }
             });
 
-            // 📞 call:signal - WebRTC Signalling (SDP/ICE)
-            socket.on('call:signal', (data: { targetId: string; conversationId: string; signal: any }) => {
-                const targetRoom = `user:${data.targetId}`;
-                namespaces.forEach(ns => {
-                    io.of(ns).to(targetRoom).emit('call:signal', {
+            // WebRTC SDP Offer / Answer / ICE relay
+            socket.on('call:signal', async (data: { targetId?: string; conversationId?: string; bookingId?: string; signal: any }) => {
+                try {
+                    const conversationId = resolveConversationId(data);
+                    const ctx = await verifyBookingCommunicationAccess({
+                        bookingId: conversationId,
+                        actorUserId: userId,
+                        actorRole: userRole,
+                        requireActiveBooking: true,
+                    });
+
+                    emitToUser(ctx.peerUserId, 'call:signal', {
                         senderId: userId,
-                        conversationId: data.conversationId,
-                        signal: data.signal
+                        conversationId,
+                        signal: data.signal,
                     });
-                });
+                } catch (error: any) {
+                    logger.warn(`call:signal rejected for ${userId}: ${error?.message}`);
+                }
             });
 
-            // 📞 call:ended - Hang up
-            socket.on('call:ended', (data: { targetId: string; conversationId: string }) => {
-                const targetRoom = `user:${data.targetId}`;
-                namespaces.forEach(ns => {
-                    io.of(ns).to(targetRoom).emit('call:ended', {
-                        conversationId: data.conversationId
+            // Hang up call & dismiss any ringing notification
+            socket.on('call:ended', async (data: { targetId?: string; conversationId?: string; bookingId?: string }) => {
+                try {
+                    const conversationId = resolveConversationId(data);
+                    const ctx = await verifyBookingCommunicationAccess({
+                        bookingId: conversationId,
+                        actorUserId: userId,
+                        actorRole: userRole,
+                        requireActiveBooking: false,
                     });
-                });
+
+                    const session = activeCallsByConversation.get(conversationId);
+                    const wasRingingByCaller =
+                        session && session.status === 'ringing' && session.callerId === userId;
+
+                    clearCallSession(conversationId);
+
+                    emitToUser(ctx.peerUserId, 'call:ended', {
+                        conversationId,
+                        callId: session?.callId,
+                        endedBy: userId,
+                    });
+
+                    if (wasRingingByCaller && session) {
+                        fcmService.sendCallCancelledPush(ctx.peerUserId, {
+                            callId: session.callId,
+                            conversationId,
+                            reason: 'cancelled',
+                        }).catch(() => {});
+                        fcmService.sendMissedCallPush(ctx.peerUserId, {
+                            callerId: userId,
+                            callerName: session.callerName,
+                            conversationId,
+                            callType: session.callType,
+                        }).catch(() => {});
+                    }
+                } catch (error: any) {
+                    logger.warn(`call:ended warning for ${userId}: ${error?.message}`);
+                }
             });
+
+            // Note: do NOT terminate connected calls on transient socket disconnect because WebRTC media + ICE continue
+            // directly peer-to-peer while socket reconnects; only clean up caller ringing calls if caller vanishes immediately?
+            // Actually keeping grace window via CALL_RING_TIMEOUT_MS handles transient reconnects cleanly!
         });
     });
 };

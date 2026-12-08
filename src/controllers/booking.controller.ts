@@ -336,7 +336,8 @@ export class BookingController {
 
     generateStartOTP = async (req: Request, res: Response, next: NextFunction) => {
         try {
-            const otp = await this.bookingService.generateStartOTP(req.params.id);
+            const regenerate = Boolean(req.body?.regenerate);
+            const otp = await this.bookingService.generateStartOTP(req.params.id, regenerate);
             res.json(successResponse({ otp }, 'Start OTP generated successfully'));
         } catch (error) {
             next(error);
@@ -345,8 +346,23 @@ export class BookingController {
 
     generateCompletionOTP = async (req: Request, res: Response, next: NextFunction) => {
         try {
-            const otp = await this.bookingService.generateCompletionOTP(req.params.id);
+            const regenerate = Boolean(req.body?.regenerate);
+            const otp = await this.bookingService.generateCompletionOTP(req.params.id, regenerate);
             res.json(successResponse({ otp }, 'OTP generated successfully'));
+        } catch (error) {
+            next(error);
+        }
+    };
+
+    setFinalPaymentMethod = async (req: Request, res: Response, next: NextFunction) => {
+        try {
+            const { method } = req.body;
+            const updated = await this.bookingService.setFinalPaymentMethod(
+                req.params.id,
+                req.user!.userId,
+                method
+            );
+            res.json(successResponse(updated, 'Final payment method updated successfully'));
         } catch (error) {
             next(error);
         }

@@ -2,124 +2,195 @@ import { Server as SocketIOServer } from 'socket.io';
 import prisma from '../../config/database';
 import logger from '../../utils/logger';
 import { sendPushToToken } from '../../services/fcm.service';
+import { verifyBookingCommunicationAccess } from '../../services/communication-auth.service';
 
 export const setupMessageHandlers = (io: SocketIOServer) => {
-    const handleSendMessage = async (socket: any, data: { recipientId: string; message: string; bookingId?: string; tempId?: string }) => {
+    const emitToUser = (targetUserId: string, eventName: string, payload: any) => {
+        ['/customer', '/partner', '/admin'].forEach((ns) => {
+            io.of(ns).to(`user:${targetUserId}`).emit(eventName, payload);
+        });
+    };
+
+    const handleSendMessage = async (
+        socket: any,
+        data: { recipientId?: string; message?: string; text?: string; bookingId?: string; conversationId?: string; tempId?: string }
+    ) => {
         try {
-            // Create message in database
+            const bookingId = String(data?.bookingId || data?.conversationId || '').trim();
+            const text = String(data?.message || data?.text || '').trim();
+            if (!bookingId || !text) {
+                return socket.emit('error', { message: 'bookingId and message text are required' });
+            }
+
+            const ctx = await verifyBookingCommunicationAccess({
+                bookingId,
+                actorUserId: socket.userId,
+                actorRole: socket.role,
+                requireActiveBooking: true,
+            });
+
+            const recipientId = ctx.peerUserId;
             const message = await prisma.message.create({
                 data: {
                     sender_id: socket.userId,
-                    receiver_id: data.recipientId,
-                    content: data.message,
+                    receiver_id: recipientId,
+                    content: text,
                     content_type: 'text',
-                    ...(data.bookingId && { booking_id: data.bookingId }),
+                    booking_id: bookingId,
                 },
                 include: {
                     sender: {
                         select: {
+                            id: true,
                             full_name: true,
                             role: true,
+                            profile: { select: { avatar_url: true } },
                         },
                     },
                 },
             });
 
-            // Emit to recipient (check all namespaces)
-            const messagePayload = {
+            const canonicalPayload = {
+                id: message.id,
+                conversationId: bookingId,
+                bookingId,
+                text: message.content,
+                contentType: message.content_type,
+                isRead: false,
+                createdAt: message.created_at,
+                sender: {
+                    id: socket.userId,
+                    name: message.sender?.full_name || 'User',
+                    role: message.sender?.role,
+                    avatarUrl: message.sender?.profile?.avatar_url,
+                },
+            };
+
+            const legacyPayload = {
                 id: message.id,
                 senderId: message.sender_id,
-                senderName: message.sender.full_name,
-                senderRole: message.sender.role,
+                senderName: message.sender?.full_name || 'User',
+                senderRole: message.sender?.role,
                 message: message.content,
-                bookingId: data.bookingId,
+                bookingId,
                 createdAt: message.created_at,
             };
 
-            // Emit to recipient in appropriate namespace
-            io.of('/customer').to(`user:${data.recipientId}`).emit('message:received', messagePayload);
-            io.of('/partner').to(`user:${data.recipientId}`).emit('message:received', messagePayload);
-            io.of('/admin').to(`user:${data.recipientId}`).emit('message:received', messagePayload);
+            emitToUser(recipientId, 'chat:message', canonicalPayload);
+            emitToUser(recipientId, 'message:received', legacyPayload);
 
-            // Confirm to sender
             socket.emit('message:sent', {
                 id: message.id,
-                tempId: data.tempId, // Optional client-side temp ID
+                tempId: data.tempId,
                 createdAt: message.created_at,
             });
 
-            // Send Firebase Push Notification to the recipient
+            // Push notification to recipient if registered
             try {
                 const recipient = await prisma.user.findUnique({
-                    where: { id: data.recipientId },
-                    select: { fcm_token: true }
+                    where: { id: recipientId },
+                    select: { fcm_token: true },
                 });
 
                 if (recipient?.fcm_token) {
+                    const previewBody = text.startsWith('$$AUDIO:')
+                        ? '🎤 Voice Message'
+                        : text.startsWith('$$LOCATION:')
+                        ? '📍 Shared Location'
+                        : text;
+
                     await sendPushToToken(recipient.fcm_token, {
-                        title: `💬 Message from ${message.sender.full_name}`,
-                        body: data.message,
+                        title: `💬 Message from ${message.sender?.full_name || 'User'}`,
+                        body: previewBody,
                         data: {
                             type: 'chat',
-                            bookingId: data.bookingId ?? '',
-                            conversationId: data.bookingId ?? '',
-                            senderName: message.sender.full_name,
-                            screen: 'Chat'
+                            bookingId,
+                            conversationId: bookingId,
+                            senderName: message.sender?.full_name || 'User',
+                            screen: 'Chat',
                         },
-                        priority: 'high'
+                        priority: 'high',
                     });
                 }
             } catch (fcmError) {
                 logger.error('[FCM] Failed to send socket chat push notification:', fcmError);
             }
 
-            logger.info(`Message sent from ${socket.userId} to ${data.recipientId}`);
-        } catch (error) {
+            logger.info(`Message sent from ${socket.userId} to ${recipientId} (booking ${bookingId})`);
+        } catch (error: any) {
             logger.error('Error sending message:', error);
-            socket.emit('error', { message: 'Failed to send message' });
+            socket.emit('error', { message: error?.message || 'Failed to send message' });
         }
     };
 
-    // Setup for all namespaces
     ['/customer', '/partner', '/admin'].forEach((namespace) => {
         io.of(namespace).on('connection', (socket: any) => {
             socket.on('message:send', (data: any) => handleSendMessage(socket, data));
 
-            // Mark messages as read
-            socket.on('message:mark_read', async (messageId: string) => {
+            // Mark unread messages read for a booking conversation (or single messageId) and notify sender
+            socket.on('message:mark_read', async (payload: string | { messageId?: string; conversationId?: string; bookingId?: string }) => {
                 try {
-                    await prisma.message.update({
-                        where: { id: messageId },
+                    const messageId = typeof payload === 'string' ? payload : payload?.messageId;
+                    let conversationId = typeof payload === 'object' ? String(payload?.conversationId || payload?.bookingId || '').trim() : '';
+
+                    if (messageId && !conversationId) {
+                        const msg = await prisma.message.findUnique({
+                            where: { id: messageId },
+                            select: { booking_id: true, sender_id: true, receiver_id: true },
+                        });
+                        if (!msg) return;
+                        if (msg.receiver_id !== socket.userId && msg.sender_id !== socket.userId) return;
+                        conversationId = msg.booking_id || '';
+                    }
+
+                    if (!conversationId) return;
+
+                    const ctx = await verifyBookingCommunicationAccess({
+                        bookingId: conversationId,
+                        actorUserId: socket.userId,
+                        actorRole: socket.role,
+                        requireActiveBooking: false,
+                    });
+
+                    const readAt = new Date();
+                    await prisma.message.updateMany({
+                        where: {
+                            booking_id: conversationId,
+                            receiver_id: socket.userId,
+                            is_read: false,
+                            ...(messageId ? { id: messageId } : {}),
+                        },
                         data: {
                             is_read: true,
-                            read_at: new Date(),
+                            read_at: readAt,
                         },
                     });
 
-                    socket.emit('message:read_confirmed', { messageId });
+                    const receiptPayload = {
+                        conversationId,
+                        bookingId: conversationId,
+                        messageId: messageId || null,
+                        readBy: socket.userId,
+                        readAt: readAt.toISOString(),
+                    };
+
+                    io.of(namespace).to(`booking_${conversationId}`).emit('message:read_confirmed', receiptPayload);
+                    emitToUser(ctx.peerUserId, 'message:read_confirmed', receiptPayload);
                 } catch (error) {
                     logger.error('Error marking message as read:', error);
                 }
             });
 
-            // Typing indicator
+            // Legacy typing compatibility scoped via optional conversationId
             socket.on('typing:start', (recipientId: string) => {
-                io.of('/customer').to(`user:${recipientId}`).emit('typing:indicator', {
-                    userId: socket.userId,
-                    typing: true,
-                });
-                io.of('/partner').to(`user:${recipientId}`).emit('typing:indicator', {
+                emitToUser(recipientId, 'typing:indicator', {
                     userId: socket.userId,
                     typing: true,
                 });
             });
 
             socket.on('typing:stop', (recipientId: string) => {
-                io.of('/customer').to(`user:${recipientId}`).emit('typing:indicator', {
-                    userId: socket.userId,
-                    typing: false,
-                });
-                io.of('/partner').to(`user:${recipientId}`).emit('typing:indicator', {
+                emitToUser(recipientId, 'typing:indicator', {
                     userId: socket.userId,
                     typing: false,
                 });

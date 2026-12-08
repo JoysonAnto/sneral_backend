@@ -503,6 +503,12 @@ router.patch(
     bookingController.addMaterialCost
 );
 
+router.patch(
+    '/:id/final-payment-method',
+    authorize('CUSTOMER', 'SERVICE_PARTNER'),
+    bookingController.setFinalPaymentMethod
+);
+
 // Move Controller import inside the file or use an existing one if available
 import { ReviewController } from '../controllers/review.controller';
 const reviewControllerInstance = new ReviewController();

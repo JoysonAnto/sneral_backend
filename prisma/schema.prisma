@@ -30,6 +30,8 @@ model User {
   is_active               Boolean             @default(true)
   role_id                 String?
   fcm_token               String?
+  voip_token              String?
+  device_type             String?
   referral_code           String?             @unique
   referred_by_code        String?
   avg_rating              Float               @default(0)

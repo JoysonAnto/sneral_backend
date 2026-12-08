@@ -70,12 +70,17 @@ export class NotificationController {
      */
     registerDevice = async (req: Request, res: Response, next: NextFunction) => {
         try {
-            const { fcmToken } = req.body;
+            const { fcmToken, deviceType, voipToken } = req.body;
             if (!fcmToken || typeof fcmToken !== 'string') {
                 res.status(400).json({ success: false, message: 'fcmToken is required' });
                 return;
             }
-            const result = await this.notificationService.updateFcmToken(req.user!.userId, fcmToken);
+            const result = await this.notificationService.updateFcmToken(
+                req.user!.userId,
+                fcmToken,
+                typeof deviceType === 'string' ? deviceType : undefined,
+                typeof voipToken === 'string' ? voipToken : undefined
+            );
             res.json(successResponse(null, result.message));
         } catch (error) {
             next(error);

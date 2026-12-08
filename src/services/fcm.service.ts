@@ -532,6 +532,159 @@ export class FcmService {
             data: { type: 'GENERAL', withdrawalId, screen: 'AdminWithdrawals' },
         });
     }
+
+    // ── VOIP & CALL NOTIFICATIONS ───────────────────────
+
+    /**
+     * High-priority VoIP wake-up push so killed/backgrounded devices ring immediately.
+     * Android receives data-only high-priority payload (handled headless by Notifee/CallKeep).
+     * iOS receives an alert/critical fallback when APNs PushKit voip_token is not active.
+     */
+    async sendIncomingCallPush(
+        recipientUserId: string,
+        params: {
+            callId: string;
+            callerId: string;
+            callerName: string;
+            conversationId: string;
+            callType: 'audio' | 'video';
+        }
+    ): Promise<boolean> {
+        const user = await prisma.user.findUnique({
+            where: { id: recipientUserId },
+            select: { fcm_token: true, device_type: true } as any,
+        }) as any;
+
+        const token = user?.fcm_token;
+        if (!token) return false;
+
+        const messaging = getFirebaseMessaging();
+        if (!messaging) {
+            logger.warn('[FCM] Firebase not initialized – skipping incoming call push');
+            return false;
+        }
+
+        const isIos = String(user?.device_type || '').toUpperCase() === 'IOS';
+        const dataPayload: Record<string, string> = {
+            type: 'call',
+            event: 'call:incoming',
+            callId: params.callId,
+            callerId: params.callerId,
+            callerName: params.callerName,
+            conversationId: params.conversationId,
+            bookingId: params.conversationId,
+            callType: params.callType,
+            title: `📞 Incoming ${params.callType === 'video' ? 'Video' : 'Voice'} Call`,
+            body: `${params.callerName} is calling you`,
+        };
+
+        try {
+            await messaging.send({
+                token,
+                ...(isIos
+                    ? {
+                          notification: {
+                              title: dataPayload.title,
+                              body: dataPayload.body,
+                          },
+                      }
+                    : {}),
+                data: dataPayload,
+                android: {
+                    priority: 'high',
+                    ttl: 30000,
+                    directBootOk: true,
+                },
+                apns: {
+                    headers: {
+                        'apns-priority': '10',
+                        'apns-push-type': isIos ? 'alert' : 'background',
+                    },
+                    payload: {
+                        aps: {
+                            ...(isIos
+                                ? {
+                                      alert: {
+                                          title: dataPayload.title,
+                                          body: dataPayload.body,
+                                      },
+                                      sound: 'default',
+                                      'interruption-level': 'time-sensitive',
+                                  }
+                                : {}),
+                            contentAvailable: true,
+                        },
+                    },
+                },
+            });
+            return true;
+        } catch (error: any) {
+            logger.error('[FCM] Incoming call push failed:', error?.message || error);
+            return false;
+        }
+    }
+
+    /** Dismisses ringing incoming-call notification if caller hangs up or call times out. */
+    async sendCallCancelledPush(
+        recipientUserId: string,
+        params: { callId: string; conversationId: string; reason: string }
+    ): Promise<boolean> {
+        const token = await getTokenForUser(recipientUserId);
+        const messaging = getFirebaseMessaging();
+        if (!token || !messaging) return false;
+
+        try {
+            await messaging.send({
+                token,
+                data: {
+                    type: 'call_cancelled',
+                    event: 'call:ended',
+                    callId: params.callId,
+                    conversationId: params.conversationId,
+                    bookingId: params.conversationId,
+                    reason: params.reason,
+                },
+                android: {
+                    priority: 'high',
+                    ttl: 15000,
+                    directBootOk: true,
+                },
+                apns: {
+                    headers: {
+                        'apns-priority': '5',
+                        'apns-push-type': 'background',
+                    },
+                    payload: { aps: { contentAvailable: true } },
+                },
+            });
+            return true;
+        } catch (error: any) {
+            logger.warn('[FCM] Call cancel push failed:', error?.message || error);
+            return false;
+        }
+    }
+
+    /** Alerts recipient about a missed call after timeout or cancellation. */
+    async sendMissedCallPush(
+        recipientUserId: string,
+        params: { callerId: string; callerName: string; conversationId: string; callType: 'audio' | 'video' }
+    ): Promise<boolean> {
+        const token = await getTokenForUser(recipientUserId);
+        if (!token) return false;
+        return sendPushToToken(token, {
+            title: '📞 Missed Call',
+            body: `You missed a ${params.callType} call from ${params.callerName}.`,
+            data: {
+                type: 'missed_call',
+                bookingId: params.conversationId,
+                conversationId: params.conversationId,
+                callerId: params.callerId,
+                callerName: params.callerName,
+                screen: 'Chat',
+            },
+            priority: 'high',
+        });
+    }
 }
 
 export const fcmService = new FcmService();
