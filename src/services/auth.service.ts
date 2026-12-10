@@ -833,11 +833,13 @@ export class AuthService {
             if (data.homeAddress !== undefined || data.home_address !== undefined) {
                 spUpdateData.home_address = data.homeAddress ?? data.home_address;
             }
-            if (data.homeLatitude !== undefined || data.home_latitude !== undefined) {
-                spUpdateData.home_latitude = Number(data.homeLatitude ?? data.home_latitude);
+            if (data.homeLatitude !== undefined && data.homeLatitude !== null || data.home_latitude !== undefined && data.home_latitude !== null) {
+                const latNum = Number(data.homeLatitude ?? data.home_latitude);
+                if (Number.isFinite(latNum)) spUpdateData.home_latitude = latNum;
             }
-            if (data.homeLongitude !== undefined || data.home_longitude !== undefined) {
-                spUpdateData.home_longitude = Number(data.homeLongitude ?? data.home_longitude);
+            if (data.homeLongitude !== undefined && data.homeLongitude !== null || data.home_longitude !== undefined && data.home_longitude !== null) {
+                const lngNum = Number(data.homeLongitude ?? data.home_longitude);
+                if (Number.isFinite(lngNum)) spUpdateData.home_longitude = lngNum;
             }
 
             // Payout preferences

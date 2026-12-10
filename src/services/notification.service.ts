@@ -105,7 +105,8 @@ export class NotificationService {
         type: string,
         title: string,
         message: string,
-        data?: any
+        data?: any,
+        options?: { sendPush?: boolean }
     ) {
         const notification = await prisma.notification.create({
             data: {
@@ -143,30 +144,32 @@ export class NotificationService {
         }
 
         // Send FCM push notification if user has a registered device token
-        try {
-            const user = await prisma.user.findUnique({
-                where: { id: userId },
-                select: { fcm_token: true },
-            });
-
-            if (user?.fcm_token) {
-                const pushed = await sendPushToToken(user.fcm_token, {
-                    title,
-                    body: message,
-                    data: {
-                        type,
-                        notificationId: notification.id,
-                        ...(data ? Object.fromEntries(
-                            Object.entries(data).map(([k, v]) => [k, String(v)])
-                        ) : {}),
-                    },
+        if (options?.sendPush !== false) {
+            try {
+                const user = await prisma.user.findUnique({
+                    where: { id: userId },
+                    select: { fcm_token: true },
                 });
-                if (pushed) {
-                    logger.info(`[FCM] Push sent to user ${userId} for type=${type}`);
+
+                if (user?.fcm_token) {
+                    const pushed = await sendPushToToken(user.fcm_token, {
+                        title,
+                        body: message,
+                        data: {
+                            type,
+                            notificationId: notification.id,
+                            ...(data ? Object.fromEntries(
+                                Object.entries(data).map(([k, v]) => [k, String(v)])
+                            ) : {}),
+                        },
+                    });
+                    if (pushed) {
+                        logger.info(`[FCM] Push sent to user ${userId} for type=${type}`);
+                    }
                 }
+            } catch (fcmError) {
+                logger.warn(`[FCM] Could not send push to user ${userId}: ${fcmError}`);
             }
-        } catch (fcmError) {
-            logger.warn(`[FCM] Could not send push to user ${userId}: ${fcmError}`);
         }
 
         return notification;

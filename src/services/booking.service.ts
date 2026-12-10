@@ -348,15 +348,27 @@ export class BookingService {
             return;
         }
 
+        // Atomic transition from PENDING so concurrent verify/retry calls never send duplicate pushes
+        const targetInitialStatus = booking.business_partner_id ? 'PENDING_ASSIGNMENT' : 'SEARCHING_PARTNER';
+        const claimed = await prisma.booking.updateMany({
+            where: { id: bookingId, status: 'PENDING' },
+            data: { status: targetInitialStatus as any },
+        });
+        if (claimed.count === 0) {
+            return;
+        }
+
         this.broadcastBookingCreated(booking);
 
         try {
+            // broadcastBookingCreated already dispatches the FCM push via notifyCustomerBookingCreated
             await this.notificationService.createNotification(
                 booking.customer_id,
                 'BOOKING_CONFIRMED',
                 'Booking Confirmed',
                 `Advance payment received for #${booking.booking_number}. Finding a verified partner near your selected location.`,
-                { bookingId: booking.id }
+                { bookingId: booking.id },
+                { sendPush: false }
             );
         } catch (err) {
             logger.warn(`Failed creating confirmation notification for booking ${bookingId}:`, err);

@@ -187,7 +187,10 @@ export class LocationTrackingController {
                 }, 'Partner not yet assigned'));
             }
 
-            // Return partner's current location and tracking info
+            // Return partner's current location and tracking info (omit location when GPS is unavailable)
+            const hasPartnerCoords =
+                booking.partner.current_latitude != null &&
+                booking.partner.current_longitude != null;
             const trackingInfo = {
                 status: booking.status,
                 partner: {
@@ -195,11 +198,13 @@ export class LocationTrackingController {
                     phone: booking.partner.user.phone_number,
                     availability: booking.partner.availability_status,
                 },
-                location: {
-                    latitude: booking.partner.current_latitude,
-                    longitude: booking.partner.current_longitude,
-                    lastUpdate: booking.partner.last_location_update,
-                }
+                location: hasPartnerCoords
+                    ? {
+                        latitude: booking.partner.current_latitude,
+                        longitude: booking.partner.current_longitude,
+                        lastUpdate: booking.partner.last_location_update,
+                    }
+                    : null,
             };
 
             return res.json(successResponse(trackingInfo, 'Tracking info retrieved'));

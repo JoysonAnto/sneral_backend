@@ -427,6 +427,22 @@ export class PaymentService {
             throw new BadRequestError('Unauthorized');
         }
 
+        if (payment.payment_status === 'COMPLETED') {
+            if (payment.booking.status === 'PENDING') {
+                try {
+                    const { BookingService } = await import('./booking.service');
+                    await new BookingService().confirmAndStartPartnerSearch(payment.booking_id, userId);
+                } catch (confirmErr) {
+                    console.error(`Failed confirming booking after already-verified Cashfree payment ${payment.booking_id}:`, confirmErr);
+                }
+            }
+            return {
+                status: 'COMPLETED',
+                paymentId: payment.id,
+                message: 'Payment already verified',
+            };
+        }
+
         if (result.status === 'PAID') {
             // Process payment success
             await prisma.$transaction(async (tx) => {
