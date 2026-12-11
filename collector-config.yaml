@@ -1,0 +1,40 @@
+# OpenTelemetry Collector configuration with Sentry Exporter for SNEARAL
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch: {}
+
+exporters:
+  debug:
+    verbosity: detailed
+  sentry:
+    url: "https://sentry.io"
+    org_slug: "${env:SENTRY_ORG_SLUG}"
+    auth_token: "${env:SENTRY_AUTH_TOKEN}"
+    auto_create_projects: true
+    routing:
+      project_from_attribute: "service.name"
+      attribute_to_project_mapping:
+        snearal-backend: "snearal-backend"
+        snearal-user-app: "snearal-user-app"
+        snearal-partner-app: "snearal-partner-app"
+        snearal-admin-dashboard: "snearal-admin-dashboard"
+    http:
+      timeout: 20s
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [sentry, debug]
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [sentry, debug]

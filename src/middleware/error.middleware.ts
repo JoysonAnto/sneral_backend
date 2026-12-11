@@ -46,17 +46,19 @@ export const errorHandler = (
         const shouldCaptureInSentry = !(err instanceof AppError) || err.statusCode >= 500;
         if (process.env.SENTRY_DSN && shouldCaptureInSentry) {
             Sentry.withScope((scope) => {
+                const safeHeaders = { ...(req.headers || {}) };
+                delete safeHeaders.authorization;
+                delete safeHeaders.cookie;
                 scope.setContext('request', {
                     method: req.method,
                     url: req.url,
-                    headers: req.headers,
+                    headers: safeHeaders,
                 });
 
-                // Add user context if available
+                // Add pseudonymous user context if available
                 if (req.user) {
                     scope.setUser({
                         id: req.user.userId,
-                        email: req.user.email,
                     });
                 }
 
