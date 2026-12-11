@@ -546,6 +546,111 @@ export class PaymentService {
         }
     }
 
+    /**
+     * Publicly reconcile a Cashfree booking payment or wallet top-up order from
+     * a Cashfree WebView return redirect or verified PG webhook.
+     */
+    async reconcileCashfreeOrder(orderId: string): Promise<{
+        status: string;
+        mode: 'booking' | 'wallet';
+        orderId: string;
+        message: string;
+    }> {
+        const cleanOrderId = (orderId || '').trim();
+        if (!cleanOrderId || !/^[A-Za-z0-9_-]{4,100}$/.test(cleanOrderId)) {
+            return {
+                status: 'NOT_FOUND',
+                mode: 'booking',
+                orderId: '',
+                message: 'Invalid or missing order reference',
+            };
+        }
+
+        if (cleanOrderId.startsWith('TOPUP_')) {
+            const candidateTxs = await prisma.transaction.findMany({
+                where: { type: 'WALLET_TOPUP' },
+                orderBy: { created_at: 'desc' },
+                take: 100,
+            });
+            const txRecord = candidateTxs.find(
+                (t: any) => t.metadata?.cashfree_order_id === cleanOrderId
+            );
+
+            if (!txRecord) {
+                return {
+                    status: 'NOT_FOUND',
+                    mode: 'wallet',
+                    orderId: cleanOrderId,
+                    message: 'Wallet top-up order not found',
+                };
+            }
+
+            const { WalletService } = await import('./wallet.service');
+            const walletResult = await new WalletService().verifyCashfreeTopup(
+                txRecord.user_id,
+                cleanOrderId
+            );
+            return {
+                status: walletResult.status === 'COMPLETED' ? 'PAID' : String(walletResult.status || 'PENDING'),
+                mode: 'wallet',
+                orderId: cleanOrderId,
+                message: walletResult.message || 'Wallet top-up checked',
+            };
+        }
+
+        const payment = await prisma.payment.findFirst({
+            where: { cashfree_order_id: cleanOrderId },
+        });
+
+        if (!payment) {
+            return {
+                status: 'NOT_FOUND',
+                mode: 'booking',
+                orderId: cleanOrderId,
+                message: 'Order reference not found',
+            };
+        }
+
+        const verifyResult = await this.verifyCashfreePayment(cleanOrderId, payment.user_id);
+        return {
+            status: verifyResult.status === 'COMPLETED' ? 'PAID' : String(verifyResult.status || 'PENDING'),
+            mode: 'booking',
+            orderId: cleanOrderId,
+            message: verifyResult.message || 'Payment status checked',
+        };
+    }
+
+    async handleCashfreeWebhook(
+        rawBody: string,
+        signature: string | undefined,
+        timestamp: string | undefined,
+        payload: any
+    ) {
+        const cashfreeService = new CashfreeService();
+        const isValid = cashfreeService.verifyPGWebhookSignature(
+            rawBody || JSON.stringify(payload || {}),
+            timestamp || '',
+            signature || ''
+        );
+
+        if (!isValid) {
+            throw new BadRequestError('Invalid Cashfree webhook signature');
+        }
+
+        const orderId: string | undefined = payload?.data?.order?.order_id;
+        if (!orderId) {
+            return { handled: false, reason: 'missing_order_id' };
+        }
+
+        const reconciliation = await this.reconcileCashfreeOrder(orderId);
+        return {
+            handled: true,
+            orderId,
+            status: reconciliation.status,
+            mode: reconciliation.mode,
+        };
+    }
+
     async processRefund(bookingId: string, amount: number, _reason: string, _adminId: string) {
         const booking = await prisma.booking.findUnique({
             where: { id: bookingId },

@@ -1,10 +1,11 @@
 // Restart trigger: 2026-04-25T09:25
 import 'dotenv/config';
-import { initializeSentry } from './config/sentry';
+import { initializeSentry, Sentry } from './config/sentry';
 initializeSentry();
 import http from 'http';
 import app from './app';
 import { logger } from './utils/logger';
+import { scrubString } from './utils/complianceScrubber';
 import prisma from './config/database';
 import { connectRedis } from './config/redis';
 import { initializeSocket } from './socket/socket.server';
@@ -94,6 +95,32 @@ process.on('SIGINT', async () => {
         await prisma.$disconnect();
         process.exit(0);
     });
+});
+
+// Global async failure safety capture (scrubbed via Sentry beforeSend)
+process.on('unhandledRejection', (reason: unknown) => {
+    const err = reason instanceof Error ? reason : new Error(scrubString(String(reason)));
+    logger.error('Unhandled Promise Rejection:', { message: scrubString(err.message) });
+    if (process.env.SENTRY_DSN) {
+        Sentry.withScope((scope) => {
+            scope.setTag('mechanism', 'unhandledRejection');
+            Sentry.captureException(err);
+        });
+    }
+});
+
+process.on('uncaughtException', (error: Error) => {
+    logger.error('Uncaught Exception:', { message: scrubString(error.message) });
+    if (process.env.SENTRY_DSN) {
+        Sentry.withScope((scope) => {
+            scope.setLevel('fatal');
+            scope.setTag('mechanism', 'uncaughtException');
+            Sentry.captureException(error);
+        });
+        Sentry.flush(2000).finally(() => process.exit(1));
+    } else {
+        process.exit(1);
+    }
 });
 
 startServer();

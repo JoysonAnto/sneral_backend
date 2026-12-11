@@ -7,7 +7,9 @@ import { validate } from '../middleware/validate.middleware';
 const router = Router();
 const paymentController = new PaymentController();
 
-// Webhook (no auth required)
+// Public Cashfree return & webhooks (no JWT required)
+router.get('/cashfree-return', paymentController.handleCashfreeReturn);
+router.post('/webhook/cashfree', paymentController.handleCashfreeWebhook);
 router.post('/webhook/razorpay', paymentController.handleRazorpayWebhook);
 
 // All other routes require authentication

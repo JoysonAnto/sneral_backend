@@ -2,6 +2,11 @@ import { Request, Response, NextFunction } from 'express';
 import { logger } from '../utils/logger';
 import { AppError } from '../utils/errors';
 import { Sentry } from '../config/sentry';
+import {
+    sanitizeHeaders,
+    scrubSensitiveData,
+    scrubString,
+} from '../utils/complianceScrubber';
 import fs from 'fs';
 import path from 'path';
 
@@ -22,41 +27,49 @@ export const errorHandler = (
     _next: NextFunction
 ): void => {
     try {
-        // Create detailed error log
+        const cleanUrl = scrubString(req.originalUrl || req.url);
+
+        // Create detailed compliance-scrubbed error log (never persist raw bodies, PII, or IP addresses)
         const errorLog = {
             timestamp: new Date().toISOString(),
             method: req.method,
-            url: req.url,
-            ip: req.ip,
+            url: cleanUrl,
             userAgent: req.get('user-agent'),
-            body: process.env.NODE_ENV === 'production' ? '[REDACTED]' : req.body,
-            params: req.params,
-            query: req.query,
+            body: scrubSensitiveData(req.body),
+            params: scrubSensitiveData(req.params),
+            query: scrubSensitiveData(req.query),
             error: {
                 name: err.name,
-                message: err.message,
-                stack: err.stack,
+                message: scrubString(err.message),
+                stack: err.stack ? scrubString(err.stack) : undefined,
             },
         };
 
         // Log to Winston
         logger.error('API Error:', errorLog);
 
-        // Send unexpected / 5xx server errors to Sentry (skip expected 4xx client/validation errors)
-        const shouldCaptureInSentry = !(err instanceof AppError) || err.statusCode >= 500;
+        const isCriticalFlow4xx =
+            err instanceof AppError &&
+            err.statusCode >= 400 &&
+            err.statusCode < 500 &&
+            (/\/payments?\b|\/webhook|\/cashfree-return|\/verify-otp\b/i.test(cleanUrl) ||
+                err.statusCode === 404);
+
+        // Send unexpected / 5xx server errors and critical flow 4xx failures to Sentry
+        const shouldCaptureInSentry = !(err instanceof AppError) || err.statusCode >= 500 || isCriticalFlow4xx;
         if (process.env.SENTRY_DSN && shouldCaptureInSentry) {
             Sentry.withScope((scope) => {
-                const safeHeaders = { ...(req.headers || {}) };
-                delete safeHeaders.authorization;
-                delete safeHeaders.cookie;
                 scope.setContext('request', {
                     method: req.method,
-                    url: req.url,
-                    headers: safeHeaders,
+                    url: cleanUrl,
+                    headers: sanitizeHeaders(req.headers as Record<string, unknown>),
+                    query: errorLog.query,
                 });
+                scope.setTag('http.method', req.method);
+                scope.setTag('http.route', scrubString(req.route?.path || req.path || cleanUrl.split('?')[0]));
 
                 // Add pseudonymous user context if available
-                if (req.user) {
+                if (req.user?.userId) {
                     scope.setUser({
                         id: req.user.userId,
                     });
@@ -65,6 +78,8 @@ export const errorHandler = (
                 // Set severity level
                 if (err instanceof AppError) {
                     scope.setLevel(err.statusCode >= 500 ? 'error' : 'warning');
+                    scope.setTag('error.code', err.code);
+                    scope.setTag('http.status_code', String(err.statusCode));
                 }
 
                 Sentry.captureException(err);

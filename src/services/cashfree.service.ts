@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import logger from '../utils/logger';
 import prisma from '../config/database';
 import { NotFoundError } from '../utils/errors';
@@ -405,6 +406,12 @@ export class CashfreeService {
                 return { success: false, message: 'Customer phone number is required for payment' };
             }
 
+            const backendPublicUrl = (
+                process.env.BACKEND_PUBLIC_URL ||
+                process.env.API_PUBLIC_URL ||
+                'https://api.snearal.com'
+            ).replace(/\/+$/, '');
+
             const body = {
                 order_id: orderId,
                 order_amount: roundedAmount,
@@ -416,7 +423,8 @@ export class CashfreeService {
                     customer_email: customerEmail || 'customer@example.com',
                 },
                 order_meta: {
-                    return_url: `${process.env.FRONTEND_URL || 'http://localhost:3000'}/payment/verify?order_id={order_id}`,
+                    return_url: `${backendPublicUrl}/api/v1/payments/cashfree-return?order_id={order_id}`,
+                    notify_url: `${backendPublicUrl}/api/v1/payments/webhook/cashfree`,
                 },
             };
 
@@ -459,6 +467,31 @@ export class CashfreeService {
         } catch (error: any) {
             logger.error('Cashfree Status Error:', error);
             return { success: false, message: error.message };
+        }
+    }
+
+    /**
+     * Verify Cashfree Payment Gateway webhook signature (`timestamp + rawBody` HMAC-SHA256 base64).
+     */
+    verifyPGWebhookSignature(rawBody: string, timestamp: string, signature: string): boolean {
+        if (!this.clientSecret || !rawBody || !timestamp || !signature) {
+            return false;
+        }
+        try {
+            const expected = crypto
+                .createHmac('sha256', this.clientSecret)
+                .update(`${timestamp}${rawBody}`)
+                .digest('base64');
+
+            const expectedBuf = Buffer.from(expected, 'utf8');
+            const actualBuf = Buffer.from(signature, 'utf8');
+            if (expectedBuf.length !== actualBuf.length) {
+                return false;
+            }
+            return crypto.timingSafeEqual(expectedBuf, actualBuf);
+        } catch (error) {
+            logger.warn('Cashfree PG webhook signature comparison failed');
+            return false;
         }
     }
 }

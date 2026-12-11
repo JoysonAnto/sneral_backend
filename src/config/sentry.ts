@@ -1,6 +1,7 @@
 import * as Sentry from '@sentry/node';
 import { nodeProfilingIntegration } from '@sentry/profiling-node';
 import logger from '../utils/logger';
+import { scrubSentryBreadcrumb, scrubSentryEvent } from '../utils/complianceScrubber';
 
 export const initializeSentry = () => {
     const sentryDsn = process.env.SENTRY_DSN;
@@ -36,6 +37,8 @@ export const initializeSentry = () => {
         dsn: sentryDsn,
         environment: process.env.NODE_ENV || 'development',
 
+        sendDefaultPii: false,
+
         // Set sample rate for performance monitoring
         tracesSampleRate: process.env.NODE_ENV === 'production' ? 0.1 : 1.0,
 
@@ -48,14 +51,13 @@ export const initializeSentry = () => {
 
         ...(spanProcessors ? { openTelemetrySpanProcessors: spanProcessors } : {}),
 
-        // Filter out sensitive data
+        // Enforce strict zero-PII compliance scrubbing before leaving process
         beforeSend(event) {
-            if (event.request?.headers) {
-                delete event.request.headers['authorization'];
-                delete event.request.headers['cookie'];
-            }
+            return scrubSentryEvent(event);
+        },
 
-            return event;
+        beforeBreadcrumb(breadcrumb) {
+            return scrubSentryBreadcrumb(breadcrumb);
         },
     });
 

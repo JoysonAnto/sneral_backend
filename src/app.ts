@@ -9,6 +9,11 @@ import routes from './routes';
 import swaggerUi from 'swagger-ui-express';
 import { swaggerSpec } from './config/swagger';
 import { corsOptions } from './config/cors';
+import { Sentry } from './config/sentry';
+import { scrubString } from './utils/complianceScrubber';
+
+const NOISY_BOT_404_REGEX =
+    /(\.env|\.git|wp-login|wp-admin|xmlrpc\.php|phpmyadmin|favicon\.ico|robots\.txt|sitemap\.xml)/i;
 
 const app: Application = express();
 
@@ -41,8 +46,17 @@ app.use(
     })
 );
 
-// Body parsers
-app.use(express.json({ limit: '10mb' }));
+// Body parsers (preserve rawBody buffer for webhook HMAC verification)
+app.use(
+    express.json({
+        limit: '10mb',
+        verify: (req: any, _res, buf) => {
+            if (req.originalUrl?.includes('/webhook')) {
+                req.rawBody = buf.toString('utf8');
+            }
+        },
+    })
+);
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
 // Compression
@@ -100,8 +114,23 @@ app.get('/debug-sentry', (_req, _res) => {
     throw new Error('My first Sentry error!');
 });
 
-// 404 handler
-app.use((_req, res) => {
+// 404 handler (captures unexpected API & payment route misses to Sentry without PII)
+app.use((req, res) => {
+    const cleanPath = scrubString((req.originalUrl || req.url || '').split('?')[0]);
+    const isTrackedPath =
+        (cleanPath.startsWith('/api/') || cleanPath.includes('/payment')) &&
+        !NOISY_BOT_404_REGEX.test(cleanPath);
+
+    if (process.env.SENTRY_DSN && isTrackedPath) {
+        Sentry.withScope((scope) => {
+            scope.setLevel('warning');
+            scope.setTag('http.status_code', '404');
+            scope.setTag('http.method', req.method);
+            scope.setTag('http.route', cleanPath);
+            Sentry.captureMessage(`HTTP 404 Route Not Found: ${req.method} ${cleanPath}`, 'warning');
+        });
+    }
+
     res.status(404).json({
         success: false,
         error: {
