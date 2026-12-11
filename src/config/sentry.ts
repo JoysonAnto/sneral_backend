@@ -1,7 +1,5 @@
 import * as Sentry from '@sentry/node';
 import { nodeProfilingIntegration } from '@sentry/profiling-node';
-import { BatchSpanProcessor } from '@opentelemetry/sdk-trace-base';
-import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
 import logger from '../utils/logger';
 
 export const initializeSentry = () => {
@@ -13,15 +11,26 @@ export const initializeSentry = () => {
     }
 
     const otelCollectorUrl = process.env.OTEL_COLLECTOR_URL?.trim();
-    const spanProcessors = otelCollectorUrl
-        ? [
-              new BatchSpanProcessor(
-                  new OTLPTraceExporter({
-                      url: otelCollectorUrl,
-                  })
-              ) as any,
-          ]
-        : undefined;
+    let spanProcessors: any[] | undefined;
+
+    if (otelCollectorUrl) {
+        try {
+            // Lazy-require so containers updated via dist-only deploy never crash if package is absent
+            // eslint-disable-next-line @typescript-eslint/no-var-requires
+            const { BatchSpanProcessor } = require('@opentelemetry/sdk-trace-base');
+            // eslint-disable-next-line @typescript-eslint/no-var-requires
+            const { OTLPTraceExporter } = require('@opentelemetry/exporter-trace-otlp-http');
+            spanProcessors = [
+                new BatchSpanProcessor(
+                    new OTLPTraceExporter({
+                        url: otelCollectorUrl,
+                    })
+                ),
+            ];
+        } catch (otelErr) {
+            logger.warn('OTLP trace exporter unavailable; continuing with direct Sentry SDK only:', otelErr);
+        }
+    }
 
     Sentry.init({
         dsn: sentryDsn,
@@ -54,7 +63,7 @@ export const initializeSentry = () => {
     Sentry.setTag('service.name', process.env.OTEL_SERVICE_NAME || 'snearal-backend');
 
     logger.info(
-        otelCollectorUrl
+        spanProcessors
             ? `Sentry initialized successfully (OTLP Collector forwarding enabled -> ${otelCollectorUrl})`
             : 'Sentry initialized successfully'
     );
