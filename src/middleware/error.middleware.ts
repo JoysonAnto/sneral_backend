@@ -45,6 +45,23 @@ export const errorHandler = (
             },
         };
 
+        // Log malformed JSON body-parser errors cleanly as HTTP 400 without Sentry 500 noise
+        const isJsonParseError =
+            err instanceof SyntaxError &&
+            ((err as any).status === 400 || (err as any).statusCode === 400 || (err as any).type === 'entity.parse.failed') &&
+            'body' in err;
+        if (isJsonParseError) {
+            logger.warn('Malformed JSON body received:', { method: req.method, url: cleanUrl });
+            res.status(400).json({
+                success: false,
+                error: {
+                    code: 'BAD_JSON',
+                    message: 'Invalid JSON request body',
+                },
+            });
+            return;
+        }
+
         // Log to Winston
         logger.error('API Error:', errorLog);
 

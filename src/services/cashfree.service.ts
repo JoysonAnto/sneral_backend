@@ -412,10 +412,13 @@ export class CashfreeService {
                 'https://api.snearal.com'
             ).replace(/\/+$/, '');
 
+            const orderExpiryTime = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+
             const body = {
                 order_id: orderId,
                 order_amount: roundedAmount,
                 order_currency: 'INR',
+                order_expiry_time: orderExpiryTime,
                 customer_details: {
                     customer_id: customerId,
                     customer_phone: customerPhone.trim(),

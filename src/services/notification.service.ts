@@ -1,6 +1,7 @@
 import prisma from '../config/database';
 import { getIO } from '../socket/socket.server';
 import logger from '../utils/logger';
+import { NotFoundError } from '../utils/errors';
 import { sendPushToToken } from './fcm.service';
 
 export class NotificationService {
@@ -54,7 +55,7 @@ export class NotificationService {
         });
 
         if (!notification || notification.user_id !== userId) {
-            throw new Error('Notification not found');
+            throw new NotFoundError('Notification not found');
         }
 
         await prisma.notification.update({
@@ -89,7 +90,7 @@ export class NotificationService {
         });
 
         if (!notification || notification.user_id !== userId) {
-            throw new Error('Notification not found');
+            throw new NotFoundError('Notification not found');
         }
 
         await prisma.notification.delete({

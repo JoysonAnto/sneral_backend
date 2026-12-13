@@ -157,6 +157,13 @@ export class LocationTrackingController {
             const booking = await prisma.booking.findUnique({
                 where: { id: bookingId },
                 include: {
+                    reviews: {
+                        select: {
+                            id: true,
+                            rating: true,
+                            type: true,
+                        },
+                    },
                     partner: {
                         include: {
                             user: {
@@ -203,6 +210,10 @@ export class LocationTrackingController {
                 (booking.partner.user as any)?.profile?.avatar_url ||
                 null;
 
+            const customerReview = Array.isArray((booking as any).reviews)
+                ? (booking as any).reviews.find((r: any) => !r?.type || r.type === 'CUSTOMER_TO_PARTNER') || null
+                : null;
+
             const trackingInfo = {
                 status: booking.status,
                 partnerAcceptedAt: (booking as any).partner_accepted_at || null,
@@ -212,6 +223,10 @@ export class LocationTrackingController {
                 estimatedDuration: (booking as any).estimated_duration ?? 0,
                 extraHours: (booking as any).extra_hours ?? 0,
                 extraHoursAmount: (booking as any).extra_hours_amount ?? 0,
+                hasRated: Boolean(customerReview),
+                rating: customerReview?.rating ?? null,
+                review: customerReview,
+                reviews: (booking as any).reviews || [],
                 partner: {
                     id: booking.partner.id,
                     user_id: booking.partner.user_id,

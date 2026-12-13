@@ -2,7 +2,7 @@ import { PrismaClient } from '@prisma/client';
 const prisma = new PrismaClient();
 
 async function runCheck() {
-    console.log('🚀 --- SNERAL PLATFORM QUALITY CHECK --- 🚀');
+    console.log('🚀 --- SNEARAL PLATFORM QUALITY CHECK --- 🚀');
 
     try {
         // 1. User & Auth

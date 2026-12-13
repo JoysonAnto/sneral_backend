@@ -32,35 +32,14 @@ router.use(authenticateToken);
  */
 router.get('/', notificationController.getNotifications);
 
-/**
- * @swagger
- * /notifications/{id}/read:
- *   patch:
- *     summary: Dismiss a single notification
- *     tags: [Real-time Tracking & Alerts]
- *     security:
- *       - bearerAuth: []
- *     parameters:
- *       - in: path
- *         name: id
- *         required: true
- *         schema: { type: string }
- *     responses:
- *       200:
- *         description: Notification marked as read
- */
-router.patch('/:id/read', notificationController.markAsRead);
-
 // Mark all as read
 router.post('/mark-all-read', notificationController.markAllAsRead);
-
-// Delete a specific notification
-router.delete('/:id', notificationController.deleteNotification);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // FCM Device Token Management
 // Mobile apps should call POST /register-device immediately after login and
 // DELETE /unregister-device on logout.
+// Must be registered BEFORE parameterized /:id routes so static paths do not match :id.
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
@@ -103,6 +82,28 @@ router.post('/register-device', notificationController.registerDevice);
  *         description: Device token removed
  */
 router.delete('/unregister-device', notificationController.unregisterDevice);
+
+/**
+ * @swagger
+ * /notifications/{id}/read:
+ *   patch:
+ *     summary: Dismiss a single notification
+ *     tags: [Real-time Tracking & Alerts]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: Notification marked as read
+ */
+router.patch('/:id/read', notificationController.markAsRead);
+
+// Delete a specific notification
+router.delete('/:id', notificationController.deleteNotification);
 
 export default router;
 

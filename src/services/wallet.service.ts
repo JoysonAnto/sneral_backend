@@ -598,12 +598,53 @@ export class WalletService {
     async getTransactions(userId: string, filters: any) {
         const { page = 1, limit = 20, type, category, startDate, endDate } = filters;
 
-        const skip = (page - 1) * limit;
+        const safePage = Math.max(1, Number(page) || 1);
+        const safeLimit = Math.min(100, Math.max(1, Number(limit) || 20));
+        const skip = (safePage - 1) * safeLimit;
+
+        const VALID_TRANSACTION_TYPES = new Set([
+            'BOOKING_PAYMENT',
+            'REFUND',
+            'PAYOUT',
+            'WALLET_TOPUP',
+            'COMMISSION',
+            'CASHBACK',
+            'TAX_DEDUCTION',
+            'PENALTY',
+            'REWARD_BONUS',
+            'REFERRAL_BONUS',
+        ]);
+        const VALID_TRANSACTION_CATEGORIES = new Set([
+            'CREDIT',
+            'DEBIT',
+            'HOLD',
+            'RELEASE',
+            'REVERSAL',
+        ]);
 
         let where: any = { user_id: userId };
 
-        if (type) where.type = type;
-        if (category) where.category = category;
+        if (category) {
+            const normalizedCategory = String(category).trim().toUpperCase();
+            if (!VALID_TRANSACTION_CATEGORIES.has(normalizedCategory)) {
+                throw new BadRequestError(`Invalid transaction category: ${category}`);
+            }
+            where.category = normalizedCategory;
+        }
+
+        if (type) {
+            const normalizedType = String(type).trim().toUpperCase();
+            if (VALID_TRANSACTION_CATEGORIES.has(normalizedType)) {
+                // Legacy/mobile clients sometimes pass ?type=DEBIT or ?type=CREDIT
+                if (!where.category) {
+                    where.category = normalizedType;
+                }
+            } else if (VALID_TRANSACTION_TYPES.has(normalizedType)) {
+                where.type = normalizedType;
+            } else {
+                throw new BadRequestError(`Invalid transaction type: ${type}`);
+            }
+        }
 
         if (startDate || endDate) {
             where.created_at = {};
@@ -615,7 +656,7 @@ export class WalletService {
             prisma.transaction.findMany({
                 where,
                 skip,
-                take: Number(limit),
+                take: safeLimit,
                 orderBy: { created_at: 'desc' },
             }),
             prisma.transaction.count({ where }),
@@ -635,8 +676,8 @@ export class WalletService {
                 metadata: (t as any).metadata,
             })),
             pagination: {
-                page: Number(page),
-                limit: Number(limit),
+                page: safePage,
+                limit: safeLimit,
                 total,
             },
         };

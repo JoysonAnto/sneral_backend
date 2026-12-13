@@ -13,6 +13,13 @@ const mockPrisma = {
     partnerRewardClaim: {
         findMany: jest.fn(),
     },
+    notification: {
+        findUnique: jest.fn(),
+    },
+    transaction: {
+        findMany: jest.fn(),
+        count: jest.fn(),
+    },
 };
 
 const mockCaptureException = jest.fn();
@@ -20,6 +27,7 @@ const mockScope = {
     setContext: jest.fn(),
     setUser: jest.fn(),
     setLevel: jest.fn(),
+    setTag: jest.fn(),
 };
 
 jest.mock('../../src/config/database', () => ({
@@ -53,7 +61,10 @@ import { errorHandler } from '../../src/middleware/error.middleware';
 import { PartnerRewardService } from '../../src/services/partner-reward.service';
 import { PartnerController } from '../../src/controllers/partner.controller';
 import { BookingService } from '../../src/services/booking.service';
-import { ForbiddenError, UnauthorizedError, AppError } from '../../src/utils/errors';
+import { NotificationService } from '../../src/services/notification.service';
+import notificationRouter from '../../src/routes/notification.routes';
+import { WalletService } from '../../src/services/wallet.service';
+import { ForbiddenError, UnauthorizedError, BadRequestError, NotFoundError, AppError } from '../../src/utils/errors';
 
 describe('Sentry Issue Bug Fixes Regression Suite', () => {
     beforeEach(() => {
@@ -199,6 +210,80 @@ describe('Sentry Issue Bug Fixes Regression Suite', () => {
             errorHandler(new Error('Unexpected crash'), req, res, next);
             expect(res.status).toHaveBeenCalledWith(500);
             expect(mockCaptureException).toHaveBeenCalledTimes(2);
+        });
+    });
+
+    describe('SNEARAL-BACKEND-Y: notification unregister-device route order & NotFoundError', () => {
+        it('registers DELETE /unregister-device before DELETE /:id so logout does not hit deleteNotification', () => {
+            const deleteLayers = (notificationRouter as any).stack.filter(
+                (layer: any) => layer.route && layer.route.methods?.delete
+            );
+            const paths = deleteLayers.map((layer: any) => layer.route.path);
+            const unregisterIdx = paths.indexOf('/unregister-device');
+            const paramIdx = paths.indexOf('/:id');
+
+            expect(unregisterIdx).toBeGreaterThanOrEqual(0);
+            expect(paramIdx).toBeGreaterThan(unregisterIdx);
+        });
+
+        it('throws NotFoundError (404) instead of raw Error (500) when notification is missing', async () => {
+            mockPrisma.notification.findUnique.mockResolvedValueOnce(null);
+            const notificationService = new NotificationService();
+            await expect(notificationService.deleteNotification('missing-id', 'user-1')).rejects.toBeInstanceOf(
+                NotFoundError
+            );
+        });
+    });
+
+    describe('SNEARAL-BACKEND-11: WalletService.getTransactions category fallback & enum validation', () => {
+        it('routes ?type=DEBIT to where.category instead of crashing Prisma TransactionType', async () => {
+            mockPrisma.transaction.findMany.mockResolvedValueOnce([]);
+            mockPrisma.transaction.count.mockResolvedValueOnce(0);
+
+            const walletService = new WalletService();
+            await walletService.getTransactions('user-1', { page: '1', limit: '20', type: 'DEBIT' });
+
+            expect(mockPrisma.transaction.findMany).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    where: expect.objectContaining({
+                        user_id: 'user-1',
+                        category: 'DEBIT',
+                    }),
+                })
+            );
+            const passedWhere = mockPrisma.transaction.findMany.mock.calls[0][0].where;
+            expect(passedWhere.type).toBeUndefined();
+        });
+
+        it('rejects invalid transaction type with BadRequestError instead of Prisma validation 500', async () => {
+            const walletService = new WalletService();
+            await expect(walletService.getTransactions('user-1', { type: 'NONEXISTENT_ENUM' })).rejects.toBeInstanceOf(
+                BadRequestError
+            );
+        });
+    });
+
+    describe('SNEARAL-BACKEND-10: Malformed JSON SyntaxError handling', () => {
+        it('returns 400 BAD_JSON without capturing in Sentry', () => {
+            process.env.SENTRY_DSN = 'https://example@sentry.io/1';
+            const syntaxErr: any = new SyntaxError('Unexpected token t in JSON at position 0');
+            syntaxErr.status = 400;
+            syntaxErr.type = 'entity.parse.failed';
+            syntaxErr.body = 'test';
+
+            const req: any = { method: 'POST', url: '/', ip: '127.0.0.1', headers: {}, get: jest.fn() };
+            const res: any = { status: jest.fn().mockReturnThis(), json: jest.fn() };
+            const next = jest.fn();
+
+            errorHandler(syntaxErr, req, res, next);
+            expect(res.status).toHaveBeenCalledWith(400);
+            expect(res.json).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    success: false,
+                    error: expect.objectContaining({ code: 'BAD_JSON' }),
+                })
+            );
+            expect(mockCaptureException).not.toHaveBeenCalled();
         });
     });
 });
