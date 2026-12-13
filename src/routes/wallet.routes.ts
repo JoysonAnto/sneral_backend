@@ -106,7 +106,9 @@ router.post(
     '/kyc/aadhaar/generate-otp',
     validate([
         body('aadhaarNumber')
-            .optional()
+            .if((_, { req }) => !req.body?.aadhaar_number)
+            .notEmpty()
+            .withMessage('Valid 12-digit Aadhaar number is required')
             .matches(/^\d{12}$/)
             .withMessage('Valid 12-digit Aadhaar number is required'),
         body('aadhaar_number')
@@ -121,6 +123,11 @@ router.post(
     '/kyc/aadhaar/verify-otp',
     validate([
         body('otp').notEmpty().withMessage('OTP is required'),
+        body('refId')
+            .if((_, { req }) => !req.body?.ref_id)
+            .notEmpty()
+            .withMessage('Aadhaar OTP refId is required'),
+        body('ref_id').optional().isString().trim(),
     ]),
     walletController.verifyAadhaarOtp
 );

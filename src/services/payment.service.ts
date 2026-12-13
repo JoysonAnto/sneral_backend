@@ -20,7 +20,7 @@ interface CreatePaymentData {
     bookingId: string;
     amount: number;
     method: 'RAZORPAY' | 'STRIPE' | 'WALLET' | 'CASHFREE';
-    type: 'ADVANCE' | 'FULL';
+    type: 'ADVANCE' | 'FULL' | 'FINAL';
 }
 
 export class PaymentService {
@@ -102,10 +102,28 @@ export class PaymentService {
             throw new BadRequestError('Unauthorized: Booking does not belong to you');
         }
 
+        if (['CANCELLED', 'CANCELED', 'REJECTED', 'EXPIRED'].includes(String(booking.status || '').toUpperCase())) {
+            throw new BadRequestError('Cannot pay for a cancelled or expired booking');
+        }
+
+        const normalizedType = data.type === 'FINAL' ? 'FULL' : data.type;
+
+        if (booking.payment_status === 'COMPLETED' && Number(booking.remaining_amount || 0) <= 0.5) {
+            throw new BadRequestError('This booking is already paid in full');
+        }
+
+        if (normalizedType === 'ADVANCE' && booking.payment_status === 'PARTIAL') {
+            throw new BadRequestError('Advance payment has already been collected for this booking');
+        }
+
         // Calculate base amount based on type
-        const baseAmount = data.type === 'ADVANCE'
-            ? booking.advance_amount
-            : booking.remaining_amount;
+        const baseAmount = normalizedType === 'ADVANCE'
+            ? Number(booking.advance_amount || 0)
+            : Number(booking.remaining_amount || 0);
+
+        if (baseAmount <= 0) {
+            throw new BadRequestError('No payable balance remaining for this booking');
+        }
 
         // Fetch dynamic platform fee per payment method
         const { PlatformSettingsService } = await import('./platform-settings.service');
@@ -120,37 +138,51 @@ export class PaymentService {
             platformFee = data.method === 'WALLET' ? 0 : 15;
         }
 
-        const totalAmount = baseAmount + platformFee;
+        const totalAmount = parseFloat((baseAmount + platformFee).toFixed(2));
 
         if (data.method === 'WALLET') {
-            // Process wallet payment
+            // Process wallet payment + Payment record + booking totals atomically
             const { WalletService } = await import('./wallet.service');
             const walletService = new WalletService();
 
-            await walletService.processBookingPayment(userId, data.bookingId, totalAmount);
+            const payment = await prisma.$transaction(async (tx) => {
+                await walletService.processBookingPayment(userId, data.bookingId, totalAmount, tx);
 
-            // Create payment record
-            const payment = await prisma.payment.create({
-                data: {
-                    booking_id: data.bookingId,
-                    user_id: userId,
-                    amount: totalAmount,
-                    payment_method: 'WALLET',
-                    payment_status: 'COMPLETED',
-                    transaction_id: `WALLET_${Date.now()}`,
-                    gateway_response: {
-                        base_amount: baseAmount,
-                        platform_fee: platformFee
-                    } as any,
-                },
+                const createdPayment = await tx.payment.create({
+                    data: {
+                        booking_id: data.bookingId,
+                        user_id: userId,
+                        amount: totalAmount,
+                        payment_method: 'WALLET',
+                        payment_status: 'COMPLETED',
+                        transaction_id: `WALLET_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+                        gateway_response: {
+                            base_amount: baseAmount,
+                            platform_fee: platformFee,
+                            type: normalizedType,
+                        } as any,
+                    },
+                });
+
+                await this.recalculateAndUpdateBookingPayment(
+                    tx,
+                    data.bookingId,
+                    Number((booking as any).total_amount || 0)
+                );
+
+                return createdPayment;
             });
 
-            await this.recalculateAndUpdateBookingPayment(
-                prisma,
-                data.bookingId,
-                Number((booking as any).total_amount || 0)
-            );
             await this.broadcastBookingPaymentUpdate(data.bookingId);
+
+            // If booking is already COMPLETED (e.g., paid remaining online/wallet after job finished), distribute partner earnings
+            if (booking.status === 'COMPLETED') {
+                try {
+                    await walletService.distributeEarnings(data.bookingId);
+                } catch (earnErr) {
+                    console.error(`Failed to distribute earnings after wallet payment for ${data.bookingId}:`, earnErr);
+                }
+            }
 
             // Confirm coupon redemption if applicable
             try {
@@ -163,12 +195,8 @@ export class PaymentService {
 
             // Confirm booking & begin searching for partners after upfront advance payment
             if (booking.status === 'PENDING') {
-                try {
-                    const { BookingService } = await import('./booking.service');
-                    await new BookingService().confirmAndStartPartnerSearch(data.bookingId, userId);
-                } catch (confirmErr) {
-                    console.error(`Failed confirming booking after wallet advance payment ${data.bookingId}:`, confirmErr);
-                }
+                const { BookingService } = await import('./booking.service');
+                await new BookingService().confirmAndStartPartnerSearch(data.bookingId, userId);
             }
 
             return {

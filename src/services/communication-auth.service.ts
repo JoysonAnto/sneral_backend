@@ -39,6 +39,10 @@ export async function verifyBookingCommunicationAccess(params: {
         where: { id: bookingId },
         include: {
             partner: { select: { id: true, user_id: true } },
+            assigned_partners: {
+                where: { status: { notIn: ['CANCELLED_BY_PARTNER', 'REASSIGNED'] } },
+                include: { partner: { select: { id: true, user_id: true } } },
+            },
         },
     });
 
@@ -58,7 +62,12 @@ export async function verifyBookingCommunicationAccess(params: {
         partnerUserId = sp?.user_id || null;
     }
 
-    let isPartner = Boolean(partnerUserId && partnerUserId === actorUserId);
+    const assignedPartners = Array.isArray((booking as any).assigned_partners)
+        ? (booking as any).assigned_partners
+        : [];
+    const matchingSecondary = assignedPartners.find((ap: any) => ap.partner?.user_id === actorUserId);
+
+    let isPartner = Boolean((partnerUserId && partnerUserId === actorUserId) || matchingSecondary);
     if (!isPartner && actorRole === 'SERVICE_PARTNER' && booking.partner_id) {
         const actingPartner = await prisma.servicePartner.findUnique({
             where: { user_id: actorUserId },
@@ -68,6 +77,10 @@ export async function verifyBookingCommunicationAccess(params: {
             isPartner = true;
             partnerUserId = actingPartner.user_id;
         }
+    }
+
+    if (!partnerUserId && assignedPartners.length > 0) {
+        partnerUserId = assignedPartners[0]?.partner?.user_id || null;
     }
 
     let isBusinessPartner = false;

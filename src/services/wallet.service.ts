@@ -26,10 +26,12 @@ export class WalletService {
     private cashfreeService = new CashfreeService();
 
     private getAvailableWithdrawable(wallet: any): number {
+        const promo = Math.max(0, Number(wallet?.promo_balance || 0));
+        const rawBalance = Math.max(0, Number(wallet?.balance || 0));
         const withdrawableTotal = typeof wallet?.withdrawable_balance === 'number'
-            ? wallet.withdrawable_balance
-            : Math.max(0, (wallet?.balance || 0) - (wallet?.promo_balance || 0));
-        return Math.max(0, withdrawableTotal - (wallet?.locked_balance || 0) - (wallet?.on_hold_balance || 0));
+            ? Math.min(rawBalance, Math.max(0, wallet.withdrawable_balance))
+            : Math.max(0, rawBalance - promo);
+        return Math.max(0, parseFloat((withdrawableTotal - (wallet?.locked_balance || 0) - (wallet?.on_hold_balance || 0)).toFixed(2)));
     }
 
     async getPromoUsageConfig(): Promise<{ maxPromoPercent: number; kycRequired: boolean }> {
@@ -84,11 +86,12 @@ export class WalletService {
             orderBy: { created_at: 'desc' },
         });
 
-        // Calculate total earnings (sum of all credits)
+        // Calculate total earnings (sum of completed credits only)
         const totalEarnings = await prisma.transaction.aggregate({
             where: {
                 user_id: userId,
-                category: 'CREDIT'
+                category: 'CREDIT',
+                status: 'COMPLETED',
             },
             _sum: {
                 amount: true
@@ -333,7 +336,7 @@ export class WalletService {
                 type: 'WALLET_TOPUP',
             },
             orderBy: { created_at: 'desc' },
-            take: 50,
+            take: 500,
         });
 
         const txRecord = candidateTxs.find((t: any) => t.metadata?.cashfree_order_id === cleanOrderId);
@@ -494,12 +497,20 @@ export class WalletService {
                     bank_name: method.bank_name,
                     account_holder: method.account_holder,
                 };
-            } else if ((partner as any)?.bank_account) {
-                payoutDetails = (partner as any).bank_account;
+            } else if ((partner as any)?.bank_account_number || (partner as any)?.upi_id) {
+                payoutDetails = {
+                    type: (partner as any).bank_account_number ? 'BANK' : 'UPI',
+                    account_number: (partner as any).bank_account_number,
+                    ifsc_code: (partner as any).bank_ifsc_code,
+                    ifsc: (partner as any).bank_ifsc_code,
+                    bank_name: (partner as any).bank_name,
+                    account_holder: (partner as any).bank_account_name,
+                    upi_id: (partner as any).upi_id,
+                };
             }
         }
 
-        if (isCustomer && Object.keys(payoutDetails).length === 0) {
+        if (Object.keys(payoutDetails).length === 0) {
             throw new BadRequestError('Please provide a UPI ID or Bank Account details for withdrawal');
         }
 
@@ -883,11 +894,47 @@ export class WalletService {
         });
     }
 
+    async restorePromoWalletForBooking(userId: string, bookingId: string, promoAmount: number) {
+        if (!promoAmount || promoAmount <= 0) return { restored: 0 };
+
+        return prisma.$transaction(async (tx) => {
+            const wallet = await tx.wallet.findUnique({ where: { user_id: userId } });
+            if (!wallet) return { restored: 0 };
+
+            const updatedWallet = await tx.wallet.update({
+                where: { user_id: userId },
+                data: {
+                    balance: { increment: promoAmount },
+                    promo_balance: { increment: promoAmount },
+                } as any,
+            });
+
+            await tx.transaction.create({
+                data: {
+                    user_id: userId,
+                    type: 'REFUND',
+                    category: 'CREDIT',
+                    status: 'COMPLETED',
+                    amount: promoAmount,
+                    description: `Promo/referral wallet credit restored for cancelled booking #${bookingId}`,
+                    balance_before: wallet.balance,
+                    balance_after: updatedWallet.balance,
+                    booking_id: bookingId,
+                    metadata: {
+                        promo_restored: promoAmount,
+                    } as any,
+                } as any,
+            });
+
+            return { restored: promoAmount };
+        });
+    }
+
     // Internal method to process booking payment (Customer pays via Wallet)
-    async processBookingPayment(userId: string, bookingId: string, amount: number) {
+    async processBookingPayment(userId: string, bookingId: string, amount: number, externalTx?: any) {
         const { maxPromoPercent } = await this.getPromoUsageConfig();
 
-        const result = await prisma.$transaction(async (tx) => {
+        const runPayment = async (tx: any) => {
             const wallet = await tx.wallet.findUnique({
                 where: { user_id: userId },
             });
@@ -896,27 +943,38 @@ export class WalletService {
                 throw new BadRequestError('Insufficient wallet balance');
             }
 
-            const promoBalance = (wallet as any).promo_balance || 0;
-            const availableWithdrawable = this.getAvailableWithdrawable(wallet);
-            const maxPromoAllowed = parseFloat(((amount * maxPromoPercent) / 100).toFixed(2));
-            const promoUsed = parseFloat(Math.min(promoBalance, maxPromoAllowed).toFixed(2));
-            const withdrawableNeeded = parseFloat((amount - promoUsed).toFixed(2));
+            // Check if upfront booking creation already applied promo_balance on this booking to avoid double 20% promo cap
+            const bookingRecord = await tx.booking.findUnique({
+                where: { id: bookingId },
+                select: { wallet_promo_discount: true },
+            });
+            const promoAlreadyApplied = Number((bookingRecord as any)?.wallet_promo_discount || 0) > 0;
 
-            if (availableWithdrawable < withdrawableNeeded) {
-                if (promoBalance > promoUsed) {
+            const promoBalance = Math.max(0, Number((wallet as any).promo_balance || 0));
+            const availableWithdrawable = this.getAvailableWithdrawable(wallet);
+            const maxPromoAllowed = promoAlreadyApplied
+                ? 0
+                : parseFloat(((amount * maxPromoPercent) / 100).toFixed(2));
+            const promoUsed = parseFloat(Math.min(promoBalance, maxPromoAllowed, Math.max(0, Number(wallet.balance || 0))).toFixed(2));
+            const withdrawableNeeded = parseFloat(Math.max(0, amount - promoUsed).toFixed(2));
+
+            if (wallet.balance < amount || availableWithdrawable < withdrawableNeeded) {
+                if (promoBalance > promoUsed && !promoAlreadyApplied) {
                     throw new BadRequestError(
-                        `Promo/referral credits can cover up to ${maxPromoPercent}% (₹${promoUsed}) per booking. Add ₹${(withdrawableNeeded - availableWithdrawable).toFixed(2)} more to pay the remainder.`
+                        `Promo/referral credits can cover up to ${maxPromoPercent}% (₹${promoUsed}) per booking. Add ₹${Math.max(0, withdrawableNeeded - availableWithdrawable).toFixed(2)} more to pay the remainder.`
                     );
                 }
                 throw new BadRequestError('Insufficient wallet balance');
             }
+
+            const withdrawableDec = Math.min(withdrawableNeeded, Math.max(0, Number((wallet as any).withdrawable_balance ?? availableWithdrawable)));
 
             const updatedWallet = await tx.wallet.update({
                 where: { user_id: userId },
                 data: {
                     balance: { decrement: amount },
                     ...(promoUsed > 0 ? { promo_balance: { decrement: promoUsed } } : {}),
-                    ...(withdrawableNeeded > 0 ? { withdrawable_balance: { decrement: withdrawableNeeded } } : {}),
+                    ...(withdrawableDec > 0 ? { withdrawable_balance: { decrement: withdrawableDec } } : {}),
                 } as any,
             });
 
@@ -933,14 +991,18 @@ export class WalletService {
                     booking_id: bookingId,
                     metadata: {
                         promo_used: promoUsed,
-                        withdrawable_used: withdrawableNeeded,
+                        withdrawable_used: withdrawableDec,
                         max_promo_percent: maxPromoPercent,
                     } as any,
                 } as any,
             });
 
             return { wallet: updatedWallet, transaction };
-        });
+        };
+
+        const result = externalTx
+            ? await runPayment(externalTx)
+            : await prisma.$transaction(runPayment);
 
         return result.transaction;
     }

@@ -169,60 +169,89 @@ export class PayoutService {
             });
 
             if (status === 'REJECTED') {
-                // Refund / Unlock funds
+                // Unlock funds cleanly without driving locked_balance negative
                 const wallet = await tx.wallet.findUnique({ where: { user_id: request.user_id } });
+                const decLock = Math.min(request.amount, Math.max(0, Number(wallet?.locked_balance || 0)));
+                const decPending = Math.min(request.amount, Math.max(0, Number(wallet?.pending_payout || 0)));
                 await tx.wallet.update({
                     where: { user_id: request.user_id },
                     data: {
-                        locked_balance: { decrement: request.amount },
-                        pending_payout: { decrement: request.amount }
+                        ...(decLock > 0 ? { locked_balance: { decrement: decLock } } : {}),
+                        ...(decPending > 0 ? { pending_payout: { decrement: decPending } } : {}),
                     } as any
                 });
 
-                // Add Reversal Transaction
-                await tx.transaction.create({
-                    data: {
-                        user_id: request.user_id,
-                        type: 'PAYOUT',
-                        category: 'REVERSAL',
-                        status: 'CANCELLED',
-                        amount: request.amount,
-                        description: `Withdrawal Rejected: ${notes || 'No reason'}`,
-                        balance_before: wallet!.balance,
-                        balance_after: wallet!.balance,
-                        metadata: { withdrawal_request_id: requestId }
-                    } as any
-                });
+                if (request.transaction_id) {
+                    await tx.transaction.update({
+                        where: { id: request.transaction_id },
+                        data: {
+                            status: 'CANCELLED',
+                            category: 'REVERSAL',
+                            description: `Withdrawal Rejected: ${notes || 'No reason'}`,
+                            balance_before: wallet!.balance,
+                            balance_after: wallet!.balance,
+                        } as any
+                    });
+                } else {
+                    await tx.transaction.create({
+                        data: {
+                            user_id: request.user_id,
+                            type: 'PAYOUT',
+                            category: 'REVERSAL',
+                            status: 'CANCELLED',
+                            amount: request.amount,
+                            description: `Withdrawal Rejected: ${notes || 'No reason'}`,
+                            balance_before: wallet!.balance,
+                            balance_after: wallet!.balance,
+                            metadata: { withdrawal_request_id: requestId }
+                        } as any
+                    });
+                }
 
             } else if (status === 'COMPLETED') {
-                // Deduct from wallet permanently
+                // Deduct permanently from locked + balance + withdrawable cleanly
                 const wallet = await tx.wallet.findUnique({ where: { user_id: request.user_id } });
-                const currentWithdrawable = (wallet as any)?.withdrawable_balance ?? wallet?.balance ?? 0;
-                const withdrawableDec = Math.min(request.amount, Math.max(0, currentWithdrawable));
+                const currentBalance = Math.max(0, Number(wallet?.balance || 0));
+                const balanceDec = Math.min(request.amount, currentBalance);
+                const currentWithdrawable = (wallet as any)?.withdrawable_balance ?? currentBalance;
+                const withdrawableDec = Math.min(balanceDec, Math.max(0, currentWithdrawable));
+                const decLock = Math.min(request.amount, Math.max(0, Number(wallet?.locked_balance || 0)));
+                const decPending = Math.min(request.amount, Math.max(0, Number(wallet?.pending_payout || 0)));
                 const updated = await tx.wallet.update({
                     where: { user_id: request.user_id },
                     data: {
-                        balance: { decrement: request.amount },
+                        balance: { decrement: balanceDec },
                         withdrawable_balance: { decrement: withdrawableDec },
-                        locked_balance: { decrement: request.amount },
-                        pending_payout: { decrement: request.amount }
+                        ...(decLock > 0 ? { locked_balance: { decrement: decLock } } : {}),
+                        ...(decPending > 0 ? { pending_payout: { decrement: decPending } } : {}),
                     } as any
                 });
 
-                // Completed Transaction
-                await tx.transaction.create({
-                    data: {
-                        user_id: request.user_id,
-                        type: 'PAYOUT',
-                        category: 'DEBIT',
-                        status: 'COMPLETED',
-                        amount: request.amount,
-                        description: `Withdrawal Completed`,
-                        balance_before: wallet!.balance,
-                        balance_after: updated.balance,
-                        metadata: { withdrawal_request_id: requestId }
-                    } as any
-                });
+                if (request.transaction_id) {
+                    await tx.transaction.update({
+                        where: { id: request.transaction_id },
+                        data: {
+                            status: 'COMPLETED',
+                            description: `Withdrawal Completed`,
+                            balance_before: wallet!.balance,
+                            balance_after: updated.balance,
+                        } as any
+                    });
+                } else {
+                    await tx.transaction.create({
+                        data: {
+                            user_id: request.user_id,
+                            type: 'PAYOUT',
+                            category: 'DEBIT',
+                            status: 'COMPLETED',
+                            amount: request.amount,
+                            description: `Withdrawal Completed`,
+                            balance_before: wallet!.balance,
+                            balance_after: updated.balance,
+                            metadata: { withdrawal_request_id: requestId }
+                        } as any
+                    });
+                }
             }
 
             return updatedRequest;

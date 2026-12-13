@@ -96,8 +96,8 @@ export const servicePhotoUpload = multer({
 });
 
 // Field configuration for service photos
-export const beforeServicePhotos = servicePhotoUpload.array('before_images', 5); // Max 5 before images
-export const afterServicePhotos = servicePhotoUpload.array('after_images', 5); // Max 5 after images
+export const beforeServicePhotos = servicePhotoUpload.array('before_images', 10); // Max 10 before images
+export const afterServicePhotos = servicePhotoUpload.array('after_images', 10); // Max 10 after images
 
 // Chat attachments configuration
 const chatAttachmentsDir = path.join(process.cwd(), 'uploads', 'chat');
@@ -118,7 +118,7 @@ const chatStorage = multer.diskStorage({
 
 const chatFileFilter = (_req: Request, file: Express.Multer.File, cb: multer.FileFilterCallback) => {
     const allowedTypes = [
-        'image/jpeg', 'image/png', 'image/webp', 'image/gif',
+        'image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif', 'image/heic', 'image/heif',
         'application/pdf',
         'video/mp4', 'video/mpeg', 'video/quicktime',
         'audio/mpeg', 'audio/wav', 'audio/ogg'
@@ -127,7 +127,7 @@ const chatFileFilter = (_req: Request, file: Express.Multer.File, cb: multer.Fil
     if (allowedTypes.includes(file.mimetype)) {
         cb(null, true);
     } else {
-        cb(new Error(`Invalid file type: ${file.mimetype}. Supported: JPG, PNG, WEBP, GIF, PDF, MP4, MP3, WAV.`));
+        cb(new Error(`Invalid file type: ${file.mimetype}. Supported: JPG, PNG, WEBP, GIF, HEIC, PDF, MP4, MP3, WAV.`));
     }
 };
 

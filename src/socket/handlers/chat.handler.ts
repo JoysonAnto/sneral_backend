@@ -13,10 +13,12 @@ interface ActiveCallSession {
     calleeId: string;
     callType: 'audio' | 'video';
     status: 'ringing' | 'connected';
+    createdAt: number;
     timeout?: NodeJS.Timeout;
 }
 
 const CALL_RING_TIMEOUT_MS = 35000;
+const CALL_STALE_TTL_MS = 2 * 60 * 60 * 1000;
 const activeCallsByConversation = new Map<string, ActiveCallSession>();
 const activeCallByUser = new Map<string, string>(); // userId -> conversationId
 
@@ -120,15 +122,22 @@ export const setupChatHandlers = (io: SocketIOServer) => {
 
                     const peerUserId = ctx.peerUserId;
 
-                    // Reject if either caller or callee is already engaged in another call
+                    // Reject if callee is actively engaged in a non-stale call on another booking
                     const calleeBusyConv = activeCallByUser.get(peerUserId);
                     if (calleeBusyConv && calleeBusyConv !== conversationId) {
-                        socket.emit('call:response', {
-                            responderId: peerUserId,
-                            conversationId,
-                            response: 'busy',
-                        });
-                        return;
+                        const existingSession = activeCallsByConversation.get(calleeBusyConv);
+                        const isStale = !existingSession || (Date.now() - existingSession.createdAt > CALL_STALE_TTL_MS);
+                        if (isStale) {
+                            clearCallSession(calleeBusyConv);
+                            activeCallByUser.delete(peerUserId);
+                        } else {
+                            socket.emit('call:response', {
+                                responderId: peerUserId,
+                                conversationId,
+                                response: 'busy',
+                            });
+                            return;
+                        }
                     }
 
                     clearCallSession(conversationId);
@@ -183,6 +192,7 @@ export const setupChatHandlers = (io: SocketIOServer) => {
                         calleeId: peerUserId,
                         callType,
                         status: 'ringing',
+                        createdAt: Date.now(),
                         timeout,
                     });
                     activeCallByUser.set(userId, conversationId);
@@ -322,9 +332,24 @@ export const setupChatHandlers = (io: SocketIOServer) => {
                 }
             });
 
-            // Note: do NOT terminate connected calls on transient socket disconnect because WebRTC media + ICE continue
-            // directly peer-to-peer while socket reconnects; only clean up caller ringing calls if caller vanishes immediately?
-            // Actually keeping grace window via CALL_RING_TIMEOUT_MS handles transient reconnects cleanly!
+            // Clean up ringing sessions if caller disconnects or release stale connected sessions after grace window
+            socket.on('disconnect', () => {
+                const activeConvId = activeCallByUser.get(userId);
+                if (!activeConvId) return;
+                const session = activeCallsByConversation.get(activeConvId);
+                if (!session) {
+                    activeCallByUser.delete(userId);
+                    return;
+                }
+                if (session.status === 'ringing' && session.callerId === userId) {
+                    setTimeout(() => {
+                        const stillRinging = activeCallsByConversation.get(activeConvId);
+                        if (stillRinging && stillRinging.callId === session.callId && stillRinging.status === 'ringing') {
+                            clearCallSession(activeConvId);
+                        }
+                    }, 5000);
+                }
+            });
         });
     });
 };

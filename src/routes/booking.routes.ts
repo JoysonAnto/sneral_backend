@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { BookingController } from '../controllers/booking.controller';
 import { authenticateToken, authorize, checkPermission } from '../middleware/auth.middleware';
 import { validate } from '../middleware/validate.middleware';
+import { body } from 'express-validator';
 import {
     createBookingValidator,
     updateBookingStatusValidator,
@@ -501,6 +502,21 @@ router.patch(
     '/:id/add-materials',
     authorize('SERVICE_PARTNER'),
     bookingController.addMaterialCost
+);
+
+router.post(
+    '/:id/extend-hours',
+    authorize('SERVICE_PARTNER', 'CUSTOMER'),
+    validate([
+        body('hours').isIn([1, 3, 5, 8]).withMessage('Extra hours must be one of 1, 3, 5, or 8'),
+    ]),
+    bookingController.extendHours
+);
+
+router.get(
+    '/:id/invoice',
+    authorize('CUSTOMER', 'SERVICE_PARTNER', 'ADMIN', 'SUPER_ADMIN'),
+    bookingController.getInvoice
 );
 
 router.patch(

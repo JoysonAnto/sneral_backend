@@ -206,6 +206,11 @@ export class BookingService {
             const advanceAmount = parseFloat(((totalAmount * advanceSettingPct) / 100).toFixed(2));
             const remainingAmount = parseFloat((totalAmount - advanceAmount).toFixed(2));
 
+            const computedEstDuration = totalEstimatedDuration > 0 ? totalEstimatedDuration : categoryServices.reduce((acc, s) => acc + s.duration, 0);
+            const computedHourlyRate = computedEstDuration > 0
+                ? parseFloat((originalSubtotal / Math.max(0.5, computedEstDuration / 60)).toFixed(2))
+                : parseFloat(originalSubtotal.toFixed(2));
+
             // Create Booking Record
             const booking = await prisma.booking.create({
                 data: {
@@ -223,6 +228,7 @@ export class BookingService {
                     total_amount: totalAmount,
                     advance_amount: advanceAmount,
                     remaining_amount: remainingAmount,
+                    hourly_rate: computedHourlyRate,
                     coupon_id: bookingDiscount > 0 && appliedCoupon ? appliedCoupon.id : null,
                     discount_amount: bookingDiscount,
                     payment_method: (['CASHFREE', 'RAZORPAY', 'STRIPE', 'ONLINE'].includes(String(data.paymentMethod || '').toUpperCase())
@@ -235,7 +241,7 @@ export class BookingService {
                     is_scheduled: data.isScheduled === true,
                     booking_type: data.bookingType === 'scheduled' ? 'SCHEDULED' : 'INSTANT',
                     scheduled_date_time: data.scheduledDateTime ? new Date(data.scheduledDateTime) : (data.isScheduled ? new Date(data.scheduledDate) : null),
-                    estimated_duration: totalEstimatedDuration > 0 ? totalEstimatedDuration : categoryServices.reduce((acc, s) => acc + s.duration, 0),
+                    estimated_duration: computedEstDuration,
                     required_partners_count: maxRequiredPartners,
                     assigned_partners_count: 0,
                     items: {
@@ -1095,11 +1101,40 @@ export class BookingService {
         try {
             const io = getIO();
             const b = booking as any;
+            const partnerPayload = b.partner ? {
+                id: b.partner.id,
+                user_id: b.partner.user_id,
+                userId: b.partner.user_id,
+                name: b.partner.user?.full_name || 'Verified Professional',
+                phone: b.partner.user?.phone_number || null,
+                rating: b.partner.average_rating ?? b.partner.rating ?? 4.8,
+                photo: b.partner.profile_image || b.partner.user?.profile_image || null,
+                user: b.partner.user ? {
+                    id: b.partner.user.id || b.partner.user_id,
+                    full_name: b.partner.user.full_name,
+                    phone_number: b.partner.user.phone_number,
+                } : undefined,
+            } : undefined;
+
             const updateData = {
                 id: b.id,
                 status: b.status,
                 bookingNumber: b.booking_number,
                 updatedAt: b.updated_at,
+                partnerAssignedAt: b.partner_assigned_at,
+                partner_assigned_at: b.partner_assigned_at,
+                partnerAcceptedAt: b.partner_accepted_at,
+                partner_accepted_at: b.partner_accepted_at,
+                startedAt: b.started_at,
+                started_at: b.started_at,
+                estimatedDuration: b.estimated_duration,
+                estimated_duration: b.estimated_duration,
+                extraHours: b.extra_hours ?? 0,
+                extra_hours: b.extra_hours ?? 0,
+                extraHoursAmount: b.extra_hours_amount ?? 0,
+                extra_hours_amount: b.extra_hours_amount ?? 0,
+                hourlyRate: b.hourly_rate ?? null,
+                hourly_rate: b.hourly_rate ?? null,
                 isScheduled: b.is_scheduled,
                 bookingType: b.booking_type === 'SCHEDULED' ? 'scheduled' : 'instant',
                 scheduledDateTime: b.scheduled_date_time,
@@ -1119,10 +1154,12 @@ export class BookingService {
                 start_otp: b.start_otp,
                 completionOtp: b.completion_otp,
                 completion_otp: b.completion_otp,
+                ...(partnerPayload ? { partner: partnerPayload, partner_id: b.partner_id } : {}),
             };
 
-            // Notify Customer
+            // Notify Customer (emit to both raw customer_id room and legacy customer: prefix room)
             io.of('/customer').to(booking.customer_id).emit('booking:update', updateData);
+            io.of('/customer').to(`booking:${booking.id}`).emit('booking:status_update', updateData);
 
             // Notify Partner if assigned
             if (booking.partner?.user_id) {
@@ -1553,6 +1590,9 @@ export class BookingService {
             if (categoryId) {
                 this.broadcastJobTaken(bookingId, categoryId);
             }
+            this.sendBookingNotifications(result).catch((err) =>
+                logger.warn(`Failed sending PARTNER_ACCEPTED notifications for ${bookingId}:`, err)
+            );
         }
 
         this.broadcastBookingUpdate(result);
@@ -1631,8 +1671,8 @@ export class BookingService {
             throw new BadRequestError('Booking must be accepted or arrived before starting');
         }
 
-        // Verify start OTP if provided
-        if (otp && (booking as any).start_otp !== otp) {
+        // Verify start OTP strictly whenever start_otp exists on booking
+        if ((booking as any).start_otp && (!otp || (booking as any).start_otp !== otp)) {
             throw new BadRequestError('Invalid Start OTP. Please ask the customer for the correct code.');
         }
 
@@ -1642,6 +1682,279 @@ export class BookingService {
             partnerId,
             'Service started'
         );
+    }
+
+    /**
+     * Compute effective hourly rate for extending an active booking (+1/+3/+5/+8 hrs).
+     */
+    private resolveBookingHourlyRate(booking: any): number {
+        if (typeof booking.hourly_rate === 'number' && booking.hourly_rate > 0) {
+            return parseFloat(booking.hourly_rate.toFixed(2));
+        }
+
+        const items = Array.isArray(booking.items) ? booking.items : [];
+        let rateSum = 0;
+        for (const item of items) {
+            const qty = Math.max(1, Number(item.quantity || 1));
+            if (item.package && Number(item.package.hours) > 0) {
+                rateSum += (Number(item.package.price || 0) / Number(item.package.hours)) * qty;
+            } else if (item.service) {
+                const durHrs = Math.max(0.5, Number(item.service.duration || 60) / 60);
+                rateSum += (Number(item.service.base_price || 0) / durHrs) * qty;
+            }
+        }
+
+        if (rateSum > 0) {
+            return parseFloat(rateSum.toFixed(2));
+        }
+
+        const baseAmount = Math.max(
+            0,
+            Number(booking.total_amount || 0) -
+                Number(booking.material_cost || 0) -
+                Number(booking.extra_hours_amount || 0)
+        );
+        const estHrs = Math.max(1, Number(booking.estimated_duration || 60) / 60);
+        return parseFloat((baseAmount / estHrs).toFixed(2));
+    }
+
+    /**
+     * Extend an active IN_PROGRESS booking by 1, 3, 5, or 8 extra hours and
+     * update total_amount / remaining_amount so final invoice combines both.
+     */
+    async extendBookingHours(
+        bookingId: string,
+        userId: string,
+        userRole: string,
+        hours: number
+    ) {
+        const ALLOWED_HOURS = [1, 3, 5, 8];
+        if (!ALLOWED_HOURS.includes(hours)) {
+            throw new BadRequestError('Extra hours must be one of 1, 3, 5, or 8');
+        }
+
+        const booking = await prisma.booking.findUnique({
+            where: { id: bookingId },
+            include: {
+                items: { include: { service: true, package: true } },
+                partner: { include: { user: true } },
+                assigned_partners: { include: { partner: true } },
+                customer: { select: { id: true, full_name: true } },
+            } as any,
+        });
+
+        if (!booking) {
+            throw new NotFoundError('Booking not found');
+        }
+
+        const isAssignedPartner = (booking as any).assigned_partners?.some(
+            (ap: any) => ap.partner?.user_id === userId && !['CANCELLED', 'CANCELLED_BY_PARTNER', 'REASSIGNED'].includes(ap.status)
+        );
+        const isAllowed =
+            booking.customer_id === userId ||
+            (booking as any).partner?.user_id === userId ||
+            isAssignedPartner ||
+            userRole === 'ADMIN' ||
+            userRole === 'SUPER_ADMIN';
+
+        if (!isAllowed) {
+            throw new UnauthorizedError('You are not authorized to extend hours for this booking');
+        }
+
+        if (booking.status !== 'IN_PROGRESS') {
+            throw new BadRequestError('Hours can only be extended while work is in progress (after Start OTP)');
+        }
+
+        const hourlyRate = this.resolveBookingHourlyRate(booking);
+        const extraCharge = parseFloat((hourlyRate * hours).toFixed(2));
+        const previousTotal = Number(booking.total_amount || 0);
+        const newTotalAmount = parseFloat((previousTotal + extraCharge).toFixed(2));
+        const newRemainingAmount = parseFloat((Number(booking.remaining_amount || 0) + extraCharge).toFixed(2));
+        const newExtraHours = parseFloat((Number((booking as any).extra_hours || 0) + hours).toFixed(2));
+        const newExtraHoursAmount = parseFloat((Number((booking as any).extra_hours_amount || 0) + extraCharge).toFixed(2));
+        const baseEstMinutes = Number((booking as any).estimated_duration || 0) > 0
+            ? Number((booking as any).estimated_duration)
+            : 60;
+        const newEstimatedDuration = baseEstMinutes + hours * 60;
+
+        const updated = await prisma.$transaction(async (tx) => {
+            const nextBooking = await tx.booking.update({
+                where: { id: bookingId },
+                data: {
+                    hourly_rate: hourlyRate,
+                    extra_hours: newExtraHours,
+                    extra_hours_amount: newExtraHoursAmount,
+                    estimated_duration: newEstimatedDuration,
+                    total_amount: newTotalAmount,
+                    remaining_amount: newRemainingAmount,
+                    ...(booking.payment_status === 'COMPLETED' && extraCharge > 0
+                        ? { payment_status: 'PARTIAL' }
+                        : {}),
+                } as any,
+                include: {
+                    customer: { select: { id: true, full_name: true, phone_number: true } },
+                    partner: { include: { user: true } },
+                    items: { include: { service: true, package: true } },
+                } as any,
+            });
+
+            await tx.bookingActivityLog.create({
+                data: {
+                    booking_id: bookingId,
+                    actor_type: userRole,
+                    actor_id: userId,
+                    action: 'HOURS_EXTENDED',
+                    details: {
+                        addedHours: hours,
+                        hourlyRate,
+                        extraCharge,
+                        newExtraHours,
+                        newExtraHoursAmount,
+                        newTotalAmount,
+                        newRemainingAmount,
+                        partnerId: booking.partner_id || null,
+                    },
+                },
+            });
+
+            return nextBooking;
+        });
+
+        try {
+            const io = getIO();
+            const extPayload = {
+                bookingId,
+                addedHours: hours,
+                hourlyRate,
+                extraCharge,
+                extraHours: newExtraHours,
+                extra_hours: newExtraHours,
+                extraHoursAmount: newExtraHoursAmount,
+                extra_hours_amount: newExtraHoursAmount,
+                estimatedDuration: newEstimatedDuration,
+                estimated_duration: newEstimatedDuration,
+                totalAmount: newTotalAmount,
+                total_amount: newTotalAmount,
+                remainingAmount: newRemainingAmount,
+                remaining_amount: newRemainingAmount,
+                paymentStatus: updated.payment_status,
+                payment_status: updated.payment_status,
+            };
+
+            io.of('/customer').to(booking.customer_id).emit('booking:hours_extended', extPayload);
+            io.of('/customer').to(`booking:${bookingId}`).emit('booking:hours_extended', extPayload);
+            if ((booking as any).partner?.user_id) {
+                io.of('/partner').to((booking as any).partner.user_id).emit('booking:hours_extended', extPayload);
+            }
+            this.broadcastBookingUpdate(updated);
+        } catch (socketErr) {
+            logger.warn(`Failed broadcasting hours extension for ${bookingId}:`, socketErr);
+        }
+
+        try {
+            await this.notificationService.createNotification(
+                booking.customer_id,
+                'BOOKING_UPDATED',
+                `+${hours} Hour${hours > 1 ? 's' : ''} Added to Your Service`,
+                `Extra ${hours} hr${hours > 1 ? 's' : ''} added (+₹${extraCharge.toFixed(0)}). Updated invoice total: ₹${newTotalAmount.toFixed(0)}.`,
+                { bookingId, addedHours: hours, extraCharge, newTotalAmount }
+            );
+        } catch (notifErr) {
+            logger.warn(`Failed sending hours extension notification for ${bookingId}:`, notifErr);
+        }
+
+        return {
+            bookingId,
+            addedHours: hours,
+            hourlyRate,
+            extraCharge,
+            extraHours: newExtraHours,
+            extraHoursAmount: newExtraHoursAmount,
+            estimatedDuration: newEstimatedDuration,
+            totalAmount: newTotalAmount,
+            remainingAmount: newRemainingAmount,
+            paymentStatus: updated.payment_status,
+            booking: updated,
+        };
+    }
+
+    /**
+     * Retrieve itemized Final Invoice (Existing Order + Add-On Hours + Materials - Discounts)
+     */
+    async getBookingInvoice(bookingId: string, userId: string, userRole: string) {
+        const booking = await prisma.booking.findUnique({
+            where: { id: bookingId },
+            include: {
+                items: { include: { service: true, package: true } },
+                customer: { select: { id: true, full_name: true, email: true, phone_number: true } },
+                partner: { include: { user: { select: { id: true, full_name: true, phone_number: true } } } },
+                assigned_partners: { include: { partner: { select: { user_id: true } } } },
+                payments: { where: { payment_status: 'COMPLETED' } },
+                invoice: true,
+            } as any,
+        });
+
+        if (!booking) {
+            throw new NotFoundError('Booking not found');
+        }
+
+        const isAssignedPartner = (booking as any).assigned_partners?.some(
+            (ap: any) => ap.partner?.user_id === userId && ap.status !== 'CANCELLED'
+        );
+        const isAdmin = userRole === 'ADMIN' || userRole === 'SUPER_ADMIN';
+        const isAllowed =
+            booking.customer_id === userId ||
+            (booking as any).partner?.user_id === userId ||
+            isAssignedPartner ||
+            isAdmin;
+
+        if (!isAllowed) {
+            throw new UnauthorizedError('Unauthorized to view this booking invoice');
+        }
+
+        const b = booking as any;
+        const extraHours = Number(b.extra_hours || 0);
+        const extraHoursAmount = Number(b.extra_hours_amount || 0);
+        const materialCost = Number(b.material_cost || 0);
+        const overtimeCharge = Number(b.overtime_charge || 0);
+        const discountAmount = Number(b.discount_amount || 0) + Number(b.wallet_promo_discount || 0);
+        const totalPayable = Number(b.total_amount || 0);
+        const baseServiceAmount = Math.max(
+            0,
+            parseFloat((totalPayable - extraHoursAmount - materialCost - overtimeCharge).toFixed(2))
+        );
+        const totalPaid = (b.payments || []).reduce((sum: number, p: any) => {
+            const baseAmt = p.gateway_response && typeof p.gateway_response.base_amount === 'number'
+                ? p.gateway_response.base_amount
+                : p.amount;
+            return sum + Number(baseAmt || 0);
+        }, 0);
+
+        return {
+            invoiceNumber: b.invoice?.invoice_number || `INV-${b.booking_number}`,
+            bookingId: b.id,
+            bookingNumber: b.booking_number,
+            status: b.status,
+            issuedAt: b.invoice?.issued_at || b.completed_at || new Date(),
+            serviceName: b.items?.[0]?.service?.name || 'Home Service',
+            estimatedDurationMinutes: b.estimated_duration || 0,
+            actualDurationMinutes: b.actual_duration || null,
+            hourlyRate: b.hourly_rate ?? this.resolveBookingHourlyRate(b),
+            breakdown: {
+                baseServiceAmount,
+                extraHours,
+                extraHoursAmount,
+                materialCost,
+                overtimeCharge,
+                discountAmount,
+                subtotalBeforeDiscount: parseFloat((totalPayable + discountAmount).toFixed(2)),
+                finalTotalAmount: totalPayable,
+                totalPaid: parseFloat(totalPaid.toFixed(2)),
+                remainingAmount: Math.max(0, parseFloat((totalPayable - totalPaid).toFixed(2))),
+            },
+            customer: b.customer ? { id: b.customer.id, name: b.customer.full_name } : null,
+            partner: b.partner ? { id: b.partner.id, name: b.partner.user?.full_name } : null,
+        };
     }
 
     /**
@@ -2370,7 +2683,9 @@ export class BookingService {
         const booking = await prisma.booking.findUnique({
             where: { id: bookingId },
             include: {
-                items: { include: { service: true } },
+                items: { include: { service: true, package: true } },
+                pause_milestones: true,
+                invoice: true,
             } as any,
         });
 
@@ -2386,24 +2701,30 @@ export class BookingService {
             throw new BadRequestError('Booking must be in progress to complete');
         }
 
-        // Record completion time
+        // Record active working duration (excluding paused overnight intervals)
         const completedAt = new Date();
         const startedAt = booking.started_at || booking.updated_at;
-        const actualDurationMinutes = Math.ceil((completedAt.getTime() - startedAt.getTime()) / (1000 * 60));
+        const pausedMs = ((booking as any).pause_milestones || []).reduce((acc: number, m: any) => {
+            if (!m?.paused_at) return acc;
+            const endPause = m.resumed_at ? new Date(m.resumed_at).getTime() : completedAt.getTime();
+            const startPause = new Date(m.paused_at).getTime();
+            return acc + Math.max(0, endPause - startPause);
+        }, 0);
+        const activeWorkingMs = Math.max(0, completedAt.getTime() - startedAt.getTime() - pausedMs);
+        const actualDurationMinutes = Math.ceil(activeWorkingMs / (1000 * 60));
 
-        // Calculate Overtime Charges
+        // Calculate Overtime Charges only beyond estimatedDuration (includes added +1/+3/+5/+8 hours) + 15-min grace
         let finalTotalAmount = booking.total_amount;
         let overtimeCharge = 0;
         const estimatedDuration = (booking as any).estimated_duration || 0;
 
-        if (estimatedDuration > 0 && actualDurationMinutes > estimatedDuration) {
-            const overtimeMinutes = actualDurationMinutes - estimatedDuration;
-            // Charge 10% of base price for every 15 mins overtime as an example
+        if (estimatedDuration > 0 && actualDurationMinutes > estimatedDuration + 15) {
+            const overtimeMinutes = actualDurationMinutes - (estimatedDuration + 15);
             const serviceItem = (booking as any).items?.[0];
             const serviceBasePrice = serviceItem?.service?.base_price || 0;
             const chargePer15Min = serviceBasePrice * 0.1;
-            overtimeCharge = Math.ceil(overtimeMinutes / 15) * chargePer15Min;
-            finalTotalAmount += overtimeCharge;
+            overtimeCharge = parseFloat((Math.ceil(overtimeMinutes / 15) * chargePer15Min).toFixed(2));
+            finalTotalAmount = parseFloat((finalTotalAmount + overtimeCharge).toFixed(2));
 
             logger.info(`Booking ${booking.booking_number} completed with overtime: ${overtimeMinutes} mins. Charge: ${overtimeCharge}`);
         }
@@ -2484,19 +2805,34 @@ export class BookingService {
         // which is triggered by updateBookingStatus('COMPLETED')
         // ---------------------------------------------------------
 
-        // Generate invoice (This could also be moved to distributeEarnings, but keeping here for now as artifact generation)
-        // Actually, distributeEarnings relies on finalized amounts.
-        // Create Invoice Record
-        await prisma.invoice.create({
-            data: {
-                invoice_number: `INV${Date.now()}`,
-                booking_id: bookingId,
-                subtotal: finalTotalAmount,
-                tax_amount: finalTotalAmount * 0.18, // 18% GST (Display purpose on Invoice)
-                discount_amount: 0,
-                total_amount: finalTotalAmount * 1.18,
-            } as any, // Cast as any because schema might differ slightly or strict checks
-        });
+        // Create or update combined Final Invoice (Base + Add-On Hours + Materials + Overtime - Discounts)
+        const discountTotal = parseFloat((Number((booking as any).discount_amount || 0) + Number((booking as any).wallet_promo_discount || 0)).toFixed(2));
+        const invoiceSubtotal = parseFloat((finalTotalAmount + discountTotal).toFixed(2));
+        const invoiceTax = parseFloat(Number((booking as any).gst_amount || 0).toFixed(2));
+
+        if ((booking as any).invoice) {
+            await prisma.invoice.update({
+                where: { booking_id: bookingId },
+                data: {
+                    subtotal: invoiceSubtotal,
+                    tax_amount: invoiceTax,
+                    discount_amount: discountTotal,
+                    total_amount: finalTotalAmount,
+                    issued_at: new Date(),
+                } as any,
+            });
+        } else {
+            await prisma.invoice.create({
+                data: {
+                    invoice_number: `INV${Date.now()}`,
+                    booking_id: bookingId,
+                    subtotal: invoiceSubtotal,
+                    tax_amount: invoiceTax,
+                    discount_amount: discountTotal,
+                    total_amount: finalTotalAmount,
+                } as any,
+            });
+        }
 
         // Update partner stats
         await prisma.servicePartner.update({
@@ -2701,23 +3037,51 @@ export class BookingService {
             return updatedBooking;
         }
 
-        // Calculate refund amount based on cancellation time
-        let refundAmount = 0;
-        if (booking.payment_status === 'COMPLETED') {
-            const hoursUntilService = (new Date(booking.scheduled_date).getTime() - Date.now()) / (1000 * 60 * 60);
+        // Calculate refund amount based on actual completed payments (supports both COMPLETED and PARTIAL advance-paid bookings)
+        const completedPayments = await prisma.payment.findMany({
+            where: {
+                booking_id: bookingId,
+                payment_status: 'COMPLETED',
+            },
+        });
+        const totalBasePaid = completedPayments.reduce((sum: number, p: any) => {
+            const gResp = p.gateway_response as any;
+            const baseAmt = (gResp && typeof gResp.base_amount === 'number') ? gResp.base_amount : p.amount;
+            return sum + Number(baseAmt || 0);
+        }, 0);
 
-            if (hoursUntilService > 24) {
-                refundAmount = booking.total_amount * 0.9; // 90% refund
-            } else if (hoursUntilService > 2) {
-                refundAmount = booking.total_amount * 0.5; // 50% refund
+        let refundAmount = 0;
+        if (totalBasePaid > 0 && (booking.payment_status === 'COMPLETED' || booking.payment_status === 'PARTIAL')) {
+            if (['PENDING', 'SEARCHING_PARTNER', 'PARTNER_NOT_FOUND'].includes(booking.status)) {
+                refundAmount = totalBasePaid;
+            } else {
+                const serviceStartRef = (booking as any).scheduled_date_time || booking.scheduled_date;
+                const hoursUntilService = (new Date(serviceStartRef).getTime() - Date.now()) / (1000 * 60 * 60);
+
+                if (hoursUntilService > 24) {
+                    refundAmount = totalBasePaid * 0.9; // 90% refund
+                } else if (hoursUntilService > 2) {
+                    refundAmount = totalBasePaid * 0.5; // 50% refund
+                }
             }
-            // Less than 2 hours: no refund
+            refundAmount = parseFloat(refundAmount.toFixed(2));
         }
 
         if (refundAmount > 0) {
             const { PaymentService } = await import('./payment.service');
             const paymentService = new PaymentService();
             await paymentService.processRefund(bookingId, refundAmount, `Cancellation refund: ${reason}`, userId);
+        }
+
+        // Release reserved promo wallet credits if booking is cancelled cleanly
+        const promoUsed = Number((booking as any).wallet_promo_discount || 0);
+        if (promoUsed > 0) {
+            try {
+                const { WalletService } = await import('./wallet.service');
+                await new WalletService().restorePromoWalletForBooking(booking.customer_id, bookingId, promoUsed);
+            } catch (promoErr) {
+                logger.warn(`Failed restoring promo credits on booking cancellation ${bookingId}:`, promoErr);
+            }
         }
 
         return await this.updateBookingStatus(

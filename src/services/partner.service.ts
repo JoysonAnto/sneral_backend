@@ -1845,9 +1845,9 @@ export class PartnerService {
             const w = await tx.wallet.update({
                 where: { user_id: userId },
                 data: {
-                    balance: { decrement: requestedAmount },
+                    locked_balance: { increment: requestedAmount },
                     pending_payout: { increment: requestedAmount }
-                }
+                } as any
             });
 
             const txRecord = await tx.transaction.create({
@@ -1856,26 +1856,43 @@ export class PartnerService {
                     amount: requestedAmount,
                     type: 'PAYOUT',
                     category: 'DEBIT',
-                    status: 'COMPLETED',
+                    status: 'PENDING',
                     balance_before: wallet.balance,
-                    balance_after: wallet.balance - requestedAmount,
-                    description: `Instant Payout to ${selectedMethod ? (selectedMethod.type === 'UPI' ? selectedMethod.upi_id : selectedMethod.account_number) : 'Primary Bank Account'}`
+                    balance_after: wallet.balance,
+                    description: `Payout requested to ${selectedMethod ? (selectedMethod.type === 'UPI' ? selectedMethod.upi_id : selectedMethod.account_number) : ((partner as any).upi_id || (partner as any).bank_account_number || 'Primary Account')}`
                 }
             });
 
-            // Create withdrawal request so Admin Payouts dashboard can review & verify settlement
+            // Create withdrawal request so Admin Payouts dashboard can review & settle cleanly
+            const fallbackBankAccount = (partner as any).bank_account_number || (partner as any).upi_id
+                ? {
+                    type: (partner as any).bank_account_number ? 'BANK' : 'UPI',
+                    account_number: (partner as any).bank_account_number,
+                    ifsc: (partner as any).bank_ifsc_code,
+                    bank_name: (partner as any).bank_name,
+                    account_holder: (partner as any).bank_account_name,
+                    upi_id: (partner as any).upi_id
+                }
+                : null;
+
+            const payoutAccountPayload = selectedMethod ? {
+                type: selectedMethod.type,
+                account_number: selectedMethod.account_number,
+                ifsc: selectedMethod.ifsc_code,
+                bank_name: selectedMethod.bank_name,
+                account_holder: selectedMethod.account_holder,
+                upi_id: selectedMethod.upi_id
+            } : fallbackBankAccount;
+
+            if (!payoutAccountPayload) {
+                throw new BadRequestError('Please add a UPI ID or Bank Account under Payout Methods before requesting a payout.');
+            }
+
             const withdrawalReq = await tx.withdrawalRequest.create({
                 data: {
                     user_id: userId,
                     amount: requestedAmount,
-                    bank_account: selectedMethod ? {
-                        type: selectedMethod.type,
-                        account_number: selectedMethod.account_number,
-                        ifsc: selectedMethod.ifsc_code,
-                        bank_name: selectedMethod.bank_name,
-                        account_holder: selectedMethod.account_holder,
-                        upi_id: selectedMethod.upi_id
-                    } : (partner as any).bank_account || {},
+                    bank_account: payoutAccountPayload,
                     status: 'PENDING',
                     transaction_id: txRecord.id,
                     admin_notes: 'Instant Payout requested via Partner App'
@@ -2157,17 +2174,24 @@ export class PartnerService {
         if (!kit) throw new NotFoundError('Merchandise kit not found');
 
         if (data.payment_method === 'WALLET') {
-            const wallet = await prisma.wallet.findUnique({
-                where: { user_id: userId }
-            });
-            if (!wallet || wallet.balance < kit.price) {
-                throw new BadRequestError(`Insufficient wallet balance (₹${wallet?.balance || 0}) for kit order of ₹${kit.price}`);
-            }
-
             await prisma.$transaction(async (tx) => {
+                const wallet = await tx.wallet.findUnique({
+                    where: { user_id: userId }
+                });
+                const availableBalance = wallet
+                    ? Math.max(0, wallet.balance - wallet.locked_balance - ((wallet as any).on_hold_balance || 0))
+                    : 0;
+                if (!wallet || availableBalance < kit.price) {
+                    throw new BadRequestError(`Insufficient available wallet balance (₹${availableBalance}) for kit order of ₹${kit.price}`);
+                }
+
+                const withdrawableDec = Math.min(kit.price, Math.max(0, Number((wallet as any).withdrawable_balance ?? wallet.balance)));
                 await tx.wallet.update({
                     where: { user_id: userId },
-                    data: { balance: { decrement: kit.price } }
+                    data: {
+                        balance: { decrement: kit.price },
+                        ...(withdrawableDec > 0 ? { withdrawable_balance: { decrement: withdrawableDec } } : {}),
+                    } as any
                 });
 
                 await tx.transaction.create({

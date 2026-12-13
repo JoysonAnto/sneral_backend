@@ -21,9 +21,9 @@ router.post(
     authorize('CUSTOMER'),
     validate([
         body('bookingId').notEmpty().isUUID(),
-        body('amount').notEmpty().isFloat({ min: 1 }),
+        body('amount').notEmpty().isFloat({ min: 0.01 }),
         body('method').notEmpty().isIn(['RAZORPAY', 'STRIPE', 'WALLET', 'CASHFREE']),
-        body('type').notEmpty().isIn(['ADVANCE', 'FULL']),
+        body('type').notEmpty().isIn(['ADVANCE', 'FULL', 'FINAL']),
     ]),
     paymentController.createPayment
 );

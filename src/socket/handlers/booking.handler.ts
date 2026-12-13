@@ -40,7 +40,10 @@ export const setupBookingHandlers = (io: SocketIOServer) => {
                     socket.emit('booking:status', {
                         bookingId,
                         status: booking.status,
+                        partnerAcceptedAt: (booking as any).partner_accepted_at || null,
                         partner: booking.partner ? {
+                            id: booking.partner.id,
+                            user_id: booking.partner.user_id,
                             name: booking.partner.user.full_name,
                             phone: booking.partner.user.phone_number,
                             location: {
@@ -206,7 +209,7 @@ export const setupBookingHandlers = (io: SocketIOServer) => {
 
                 if (booking && booking.partner?.user_id === socket.userId) {
                     // Emit to customer
-                    customerNamespace.to(`booking:${data.bookingId}`).emit('booking:status_updated', {
+                    customerNamespace.to(`booking:${data.bookingId}`).emit('booking:status_update', {
                         bookingId: data.bookingId,
                         status: data.status,
                         timestamp: new Date(),

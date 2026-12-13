@@ -294,6 +294,10 @@ export class BookingController {
             if (!imageUrls || !Array.isArray(imageUrls) || imageUrls.length === 0) {
                 throw new Error('No image URLs provided');
             }
+            if (imageUrls.length > 10) {
+                res.status(400).json({ success: false, error: { code: 'TOO_MANY_PHOTOS', message: 'Maximum 10 photos allowed per upload' } });
+                return;
+            }
 
             const result = await this.bookingService.uploadBeforeServicePhotos(
                 req.params.id,
@@ -321,6 +325,10 @@ export class BookingController {
             const { imageUrls } = req.body;
             if (!imageUrls || !Array.isArray(imageUrls) || imageUrls.length === 0) {
                 throw new Error('No image URLs provided');
+            }
+            if (imageUrls.length > 10) {
+                res.status(400).json({ success: false, error: { code: 'TOO_MANY_PHOTOS', message: 'Maximum 10 photos allowed per upload' } });
+                return;
             }
 
             const result = await this.bookingService.uploadAfterServicePhotos(
@@ -425,12 +433,17 @@ export class BookingController {
                 throw new Error('Service partner profile not found');
             }
 
-            const { otp, images, reason } = req.body;
+            const { otp, images, pause_photos, reason } = req.body;
+            const photoUrls = Array.isArray(images) ? images : Array.isArray(pause_photos) ? pause_photos : [];
+            if (photoUrls.length > 10) {
+                res.status(400).json({ success: false, error: { code: 'TOO_MANY_PHOTOS', message: 'Maximum 10 photos allowed per upload' } });
+                return;
+            }
             const result = await this.bookingService.verifyPauseJob(
                 req.params.id,
                 partner.id,
                 otp,
-                images || [],
+                photoUrls,
                 reason
             );
             res.json(successResponse(result, 'Job paused successfully'));
@@ -470,12 +483,17 @@ export class BookingController {
                 throw new Error('Service partner profile not found');
             }
 
-            const { otp, images } = req.body;
+            const { otp, images, resume_photos } = req.body;
+            const photoUrls = Array.isArray(images) ? images : Array.isArray(resume_photos) ? resume_photos : [];
+            if (photoUrls.length > 10) {
+                res.status(400).json({ success: false, error: { code: 'TOO_MANY_PHOTOS', message: 'Maximum 10 photos allowed per upload' } });
+                return;
+            }
             const result = await this.bookingService.verifyResumeJob(
                 req.params.id,
                 partner.id,
                 otp,
-                images || []
+                photoUrls
             );
             res.json(successResponse(result, 'Job resumed successfully'));
         } catch (error) {
@@ -536,6 +554,35 @@ export class BookingController {
             );
 
             res.json(successResponse(updated, 'Material cost added successfully'));
+        } catch (error) {
+            next(error);
+        }
+    };
+
+    extendHours = async (req: Request, res: Response, next: NextFunction) => {
+        try {
+            const { id } = req.params;
+            const hours = Number(req.body?.hours);
+            const result = await this.bookingService.extendBookingHours(
+                id,
+                req.user!.userId,
+                req.user!.role,
+                hours
+            );
+            res.json(successResponse(result, `Extended booking by ${hours} hour${hours > 1 ? 's' : ''}`));
+        } catch (error) {
+            next(error);
+        }
+    };
+
+    getInvoice = async (req: Request, res: Response, next: NextFunction) => {
+        try {
+            const invoice = await this.bookingService.getBookingInvoice(
+                req.params.id,
+                req.user!.userId,
+                req.user!.role
+            );
+            res.json(successResponse(invoice, 'Booking invoice retrieved successfully'));
         } catch (error) {
             next(error);
         }

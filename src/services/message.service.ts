@@ -50,6 +50,7 @@ export class MessageService {
           is_read
         FROM messages
         WHERE (sender_id = ${userId} OR receiver_id = ${userId})
+          AND booking_id IS NOT NULL
           AND content NOT LIKE '$$WEBRTC:%'
         ORDER BY created_at DESC
       ) sub

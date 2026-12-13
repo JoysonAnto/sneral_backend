@@ -161,8 +161,10 @@ export class LocationTrackingController {
                         include: {
                             user: {
                                 select: {
+                                    id: true,
                                     full_name: true,
                                     phone_number: true,
+                                    profile: { select: { avatar_url: true } },
                                 }
                             }
                         }
@@ -183,7 +185,8 @@ export class LocationTrackingController {
                 return res.json(successResponse({
                     status: booking.status,
                     partner: null,
-                    location: null
+                    location: null,
+                    arrivalPromiseMinutes: 30,
                 }, 'Partner not yet assigned'));
             }
 
@@ -191,11 +194,32 @@ export class LocationTrackingController {
             const hasPartnerCoords =
                 booking.partner.current_latitude != null &&
                 booking.partner.current_longitude != null;
+            const acceptedAt = (booking as any).partner_accepted_at || (booking as any).partner_assigned_at || null;
+            const arrivalDeadline = acceptedAt
+                ? new Date(new Date(acceptedAt).getTime() + 30 * 60 * 1000).toISOString()
+                : null;
+            const partnerPhoto =
+                (booking.partner as any).profile_image ||
+                (booking.partner.user as any)?.profile?.avatar_url ||
+                null;
+
             const trackingInfo = {
                 status: booking.status,
+                partnerAcceptedAt: (booking as any).partner_accepted_at || null,
+                partnerAssignedAt: (booking as any).partner_assigned_at || null,
+                arrivalPromiseMinutes: 30,
+                arrivalDeadline,
+                estimatedDuration: (booking as any).estimated_duration ?? 0,
+                extraHours: (booking as any).extra_hours ?? 0,
+                extraHoursAmount: (booking as any).extra_hours_amount ?? 0,
                 partner: {
+                    id: booking.partner.id,
+                    user_id: booking.partner.user_id,
+                    userId: booking.partner.user_id,
                     name: booking.partner.user.full_name,
                     phone: booking.partner.user.phone_number,
+                    rating: (booking.partner as any).rating ?? 4.8,
+                    photo: partnerPhoto,
                     availability: booking.partner.availability_status,
                 },
                 location: hasPartnerCoords

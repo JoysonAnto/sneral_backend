@@ -53,45 +53,76 @@ export class LocationTrackingService {
                 bookingId,
             });
 
-            // If there's an active booking, broadcast to customer
-            if (bookingId) {
-                const booking = await prisma.booking.findUnique({
-                    where: { id: bookingId },
-                    select: {
-                        customer_id: true,
-                        status: true,
-                        service_latitude: true,
-                        service_longitude: true
-                    },
-                });
+            // If bookingId is supplied, broadcast directly; otherwise resolve any active booking for this partner
+            const activeBookings = bookingId
+                ? await prisma.booking.findMany({
+                      where: { id: bookingId },
+                      select: {
+                          id: true,
+                          customer_id: true,
+                          status: true,
+                          service_latitude: true,
+                          service_longitude: true,
+                      },
+                  })
+                : await prisma.booking.findMany({
+                      where: {
+                          status: {
+                              in: ['PARTNER_ASSIGNED', 'PARTNER_ACCEPTED', 'PARTNER_ARRIVED', 'IN_PROGRESS'],
+                          },
+                          OR: [
+                              { partner_id: partnerId },
+                              {
+                                  assigned_partners: {
+                                      some: {
+                                          partner_id: partnerId,
+                                          status: { notIn: ['CANCELLED_BY_PARTNER', 'REASSIGNED'] },
+                                      },
+                                  },
+                              },
+                          ],
+                      },
+                      select: {
+                          id: true,
+                          customer_id: true,
+                          status: true,
+                          service_latitude: true,
+                          service_longitude: true,
+                      },
+                  });
 
-                if (booking) {
-                    io.of('/customer').to(`customer:${booking.customer_id}`).emit('partner:location_update', {
-                        partnerId,
-                        latitude,
-                        longitude,
-                        accuracy,
-                        timestamp: locationRecord.recorded_at,
-                        bookingId,
-                    });
+            for (const booking of activeBookings) {
+                const locPayload = {
+                    partnerId,
+                    latitude,
+                    longitude,
+                    accuracy,
+                    timestamp: locationRecord.recorded_at,
+                    bookingId: booking.id,
+                };
+                io.of('/customer').to(`customer:${booking.customer_id}`).emit('partner:location_update', locPayload);
+                io.of('/customer').to(booking.customer_id).emit('partner:location_update', locPayload);
+                io.of('/customer').to(`booking:${booking.id}`).emit('partner:location_update', locPayload);
 
-                    // Proximity Detection: If partner is within 100m of destination
-                    if (booking.status === 'PARTNER_ASSIGNED' || booking.status === 'PARTNER_ACCEPTED') {
-                        if (booking.service_latitude && booking.service_longitude) {
-                            const distance = this.calculateDistance(
-                                latitude,
-                                longitude,
-                                booking.service_latitude,
-                                booking.service_longitude
-                            );
+                // Proximity Detection: If partner is within 100m of destination
+                if (booking.status === 'PARTNER_ASSIGNED' || booking.status === 'PARTNER_ACCEPTED') {
+                    if (booking.service_latitude && booking.service_longitude) {
+                        const distance = this.calculateDistance(
+                            latitude,
+                            longitude,
+                            booking.service_latitude,
+                            booking.service_longitude
+                        );
 
-                            // If less than 0.1km (100m)
-                            if (distance <= 0.1) {
-                                io.of('/customer').to(`customer:${booking.customer_id}`).emit('partner:arrived_soon', {
-                                    bookingId,
-                                    distance: Math.round(distance * 1000) // in meters
-                                });
-                            }
+                        // If less than 0.1km (100m)
+                        if (distance <= 0.1) {
+                            const nearPayload = {
+                                bookingId: booking.id,
+                                distance: Math.round(distance * 1000), // in meters
+                            };
+                            io.of('/customer').to(`customer:${booking.customer_id}`).emit('partner:arrived_soon', nearPayload);
+                            io.of('/customer').to(booking.customer_id).emit('partner:arrived_soon', nearPayload);
+                            io.of('/customer').to(`booking:${booking.id}`).emit('partner:arrived_soon', nearPayload);
                         }
                     }
                 }

@@ -94,13 +94,17 @@ export class PartnerRewardService {
                     const [updatedWallet] = await prisma.$transaction([
                         prisma.wallet.update({
                             where: { id: wallet.id },
-                            data: { balance: balanceAfter }
+                            data: {
+                                balance: { increment: rule.reward_amount },
+                                withdrawable_balance: { increment: rule.reward_amount },
+                            } as any
                         }),
                         prisma.transaction.create({
                             data: {
                                 user_id: partner.user_id,
                                 type: 'REWARD_BONUS' as any,
                                 category: 'CREDIT',
+                                status: 'COMPLETED',
                                 amount: rule.reward_amount,
                                 balance_before: balanceBefore,
                                 balance_after: balanceAfter,

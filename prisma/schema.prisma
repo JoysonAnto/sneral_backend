@@ -476,6 +476,9 @@ model Booking {
   dynamic_multiplier    Float                    @default(1.0)
   estimated_duration    Int                      @default(0)
   overtime_charge       Float                    @default(0)
+  extra_hours           Float                    @default(0)
+  extra_hours_amount    Float                    @default(0)
+  hourly_rate           Float?
   material_cost         Float                    @default(0)
   material_bill_image   String?
   gst_amount            Float                    @default(0)
