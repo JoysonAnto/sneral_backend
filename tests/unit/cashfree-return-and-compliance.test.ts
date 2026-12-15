@@ -265,6 +265,14 @@ describe('Compliance Scrubber & Cashfree Redirect 404 Fix', () => {
             const botRes = await request(app).get('/.env');
             expect(botRes.status).toBe(404);
             expect(mockCaptureMessage).not.toHaveBeenCalled();
+
+            const rootApiProbe = await request(app).get('/api/');
+            expect(rootApiProbe.status).toBe(404);
+            const usageProbe = await request(app).get('/api/usage/stats');
+            expect(usageProbe.status).toBe(404);
+            const foreignHostProbe = await request(app).get('/api/v1/nonexistent-foreign-probe').set('Host', 'api.unocoin.com');
+            expect(foreignHostProbe.status).toBe(404);
+            expect(mockCaptureMessage).not.toHaveBeenCalled();
         });
     });
 });

@@ -13,7 +13,7 @@ import { Sentry } from './config/sentry';
 import { scrubString } from './utils/complianceScrubber';
 
 const NOISY_BOT_404_REGEX =
-    /(\.env|\.git|wp-login|wp-admin|xmlrpc\.php|phpmyadmin|favicon\.ico|robots\.txt|sitemap\.xml|sonicos|\/api\/mcp\b|\/api\/user-details\b|\/api\/(?:v\d+\/)?(?:auth\/)?login\b|\/api\/auth\/check\b|cgi-bin|actuator)/i;
+    /(^\/api\/?$|\/api\/usage\/stats\b|\.env|\.git|wp-login|wp-admin|xmlrpc\.php|phpmyadmin|favicon\.ico|robots\.txt|sitemap\.xml|sonicos|\/api\/mcp\b|\/api\/user-details\b|\/api\/(?:v\d+\/)?(?:auth\/)?login\b|\/api\/auth\/check\b|cgi-bin|actuator)/i;
 const ALLOWED_TRACKED_HOST_REGEX = /^(?:(?:api|admin|www)\.)?snearal\.com$|^(?:localhost|127\.0\.0\.1|52\.66\.242\.25)(?::\d+)?$/i;
 
 const app: Application = express();
