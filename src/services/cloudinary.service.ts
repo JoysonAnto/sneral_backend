@@ -73,7 +73,8 @@ class CloudinaryService {
             .trim()
             .replace(/[^a-zA-Z0-9_-]/g, '_')
             .slice(0, 40);
-        const filename = `service_${sanitized}_${Date.now()}`;
+        const suffix = Math.random().toString(36).slice(2, 7);
+        const filename = `service_${sanitized}_${Date.now()}_${suffix}`;
         const result = await this.uploadImage(buffer, 'snearal/services', filename);
         return result.secureUrl;
     }
@@ -87,7 +88,8 @@ class CloudinaryService {
             .trim()
             .replace(/[^a-zA-Z0-9_-]/g, '_')
             .slice(0, 40);
-        const filename = `category_${sanitized}_${Date.now()}`;
+        const suffix = Math.random().toString(36).slice(2, 7);
+        const filename = `category_${sanitized}_${Date.now()}_${suffix}`;
         const result = await this.uploadImage(buffer, 'snearal/categories', filename);
         return result.secureUrl;
     }

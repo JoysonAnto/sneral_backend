@@ -45,6 +45,19 @@ export const errorHandler = (
             },
         };
 
+        // Return 400 cleanly for malformed URL encoding (e.g., GET /%c0) without Sentry 500 noise
+        if (err instanceof URIError) {
+            logger.warn('Malformed URI encoding received:', { method: req.method, url: cleanUrl });
+            res.status(400).json({
+                success: false,
+                error: {
+                    code: 'INVALID_URI',
+                    message: 'Malformed URL path',
+                },
+            });
+            return;
+        }
+
         // Log malformed JSON body-parser errors cleanly as HTTP 400 without Sentry 500 noise
         const isJsonParseError =
             err instanceof SyntaxError &&
@@ -65,12 +78,20 @@ export const errorHandler = (
         // Log to Winston
         logger.error('API Error:', errorLog);
 
+        const isScannerProbe =
+            err instanceof AppError &&
+            err.statusCode === 404 &&
+            (/\.(php|rb|py|pl|cgi|asp|aspx|jsp|bak|old|orig|save|swp|pem|key|crt|log|cfg|conf|ini|yml|yaml|toml|md|sql|tar|gz|zip)$/i.test(cleanUrl) ||
+                /\/(?:_profiler|wp-admin|wp-login|xmlrpc|\.env|\.git)/i.test(cleanUrl) ||
+                !/^\/api\/v1\//i.test(cleanUrl));
+
         const isCriticalFlow4xx =
+            !isScannerProbe &&
             err instanceof AppError &&
             err.statusCode >= 400 &&
             err.statusCode < 500 &&
             (/\/payments?\b|\/webhook|\/cashfree-return|\/verify-otp\b/i.test(cleanUrl) ||
-                err.statusCode === 404);
+                (err.statusCode === 404 && err.code !== 'NOT_FOUND' && /^\/api\/v1\/(payments?|bookings?|orders?|wallet)/i.test(cleanUrl)));
 
         // Send unexpected / 5xx server errors and critical flow 4xx failures to Sentry
         const shouldCaptureInSentry = !(err instanceof AppError) || err.statusCode >= 500 || isCriticalFlow4xx;

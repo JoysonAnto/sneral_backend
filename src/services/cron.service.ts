@@ -79,50 +79,55 @@ export class CronService {
 
         this.jobs.push(abandonedBookingJob);
 
-        // Run every minute to retry partner search for PARTNER_NOT_FOUND
+        // Run every minute to auto-retry partner search for PARTNER_NOT_FOUND (up to 3 total attempts)
         const retryPartnerSearchJob = cron.schedule('* * * * *', async () => {
             try {
-                const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000);
-                
+                const oneMinuteAgo = new Date(Date.now() - 60 * 1000);
+
                 const retryBookings = await prisma.booking.findMany({
                     where: {
                         status: 'PARTNER_NOT_FOUND',
-                        updated_at: { lt: fiveMinutesAgo },
+                        partner_id: null,
+                        retry_count: { lt: 2 },
+                        updated_at: { lt: oneMinuteAgo },
                     },
                 });
 
                 if (retryBookings.length > 0) {
                     const bookingService = new BookingService();
+                    const { getIO } = await import('../socket/socket.server');
+                    const io = getIO();
+
                     for (const booking of retryBookings) {
                         try {
-                            if (booking.retry_count >= 3) {
-                                await bookingService.updateBookingStatus(
-                                    booking.id,
-                                    'CANCELLED',
-                                    'SYSTEM',
-                                    'Automatically cancelled after 3 failed attempts to find a partner.'
-                                );
-                                logger.info(`Cancelled booking ${booking.id} after max retries.`);
-                            } else {
-                                // Increment retry count and set status to SEARCHING_PARTNER
-                                await prisma.booking.update({
-                                    where: { id: booking.id },
-                                    data: {
-                                        status: 'SEARCHING_PARTNER',
-                                        retry_count: { increment: 1 },
-                                        status_history: {
-                                            create: {
-                                                status: 'SEARCHING_PARTNER',
-                                                changed_by: 'SYSTEM',
-                                                notes: `Retrying partner search. Attempt ${booking.retry_count + 1}/3`,
-                                            }
-                                        }
-                                    }
-                                });
-                                // Trigger partner search logic
-                                await bookingService.findAndNotifyPartners(booking.id);
-                                logger.info(`Retrying partner search for booking ${booking.id}. Attempt ${booking.retry_count + 1}`);
-                            }
+                            const nextRetryCount = (booking.retry_count || 0) + 1;
+                            const attemptNumber = nextRetryCount + 1;
+
+                            await prisma.booking.update({
+                                where: { id: booking.id },
+                                data: {
+                                    retry_count: { increment: 1 },
+                                    current_search_radius: 2.0,
+                                },
+                            });
+
+                            await bookingService.findAndNotifyPartners(booking.id);
+
+                            io.of('/customer').to(booking.customer_id).emit('booking:retry_started', {
+                                bookingId: booking.id,
+                                status: 'SEARCHING_PARTNER',
+                                attempt: attemptNumber,
+                                maxAttempts: 3,
+                                message: `Retrying partner search automatically (Attempt ${attemptNumber} of 3)...`,
+                            });
+                            io.of('/customer').to(booking.customer_id).emit('booking:status_update', {
+                                bookingId: booking.id,
+                                status: 'SEARCHING_PARTNER',
+                                attempt: attemptNumber,
+                                maxAttempts: 3,
+                            });
+
+                            logger.info(`Retrying partner search for booking ${booking.id}. Attempt ${attemptNumber}/3`);
                         } catch (err) {
                             logger.error(`Failed to process retry for booking ${booking.id}:`, err);
                         }
@@ -156,7 +161,12 @@ export class CronService {
                         customer: {
                             select: { id: true, full_name: true }
                         },
-                        activity_logs: true
+                        activity_logs: true,
+                        status_history: {
+                            where: { status: 'SEARCHING_PARTNER' },
+                            orderBy: { created_at: 'desc' },
+                            take: 1,
+                        },
                     }
                 });
 
@@ -169,15 +179,25 @@ export class CronService {
 
                 for (const booking of searchingBookings) {
                     try {
-                        const elapsedSeconds = (now - booking.created_at.getTime()) / 1000;
+                        const searchStartTime = booking.status_history?.[0]?.created_at?.getTime() || booking.created_at.getTime();
+                        const elapsedSeconds = (now - searchStartTime) / 1000;
                         const serviceItem = booking.items[0];
                         const serviceName = serviceItem?.service?.name || 'Service';
                         const currentRadius = (booking as any).current_search_radius || 2.0;
-                        const logActions = new Set(booking.activity_logs.map(l => l.action));
+                        const durationMinutes = booking.estimated_duration || 60;
+                        const durationHours = Number((durationMinutes / 60).toFixed(1));
+                        const attempt = (booking.retry_count || 0) + 1;
+                        const maxAttempts = 3;
+                        const willAutoRetry = (booking.retry_count || 0) < 2;
+                        const recentLogActions = new Set(
+                            booking.activity_logs
+                                .filter((l) => l.created_at.getTime() >= searchStartTime)
+                                .map((l) => l.action)
+                        );
 
                         // 1. TIMEOUT AT 5 MINUTES (300 SECONDS) -> PARTNER_NOT_FOUND
                         if (elapsedSeconds >= 300) {
-                            logger.warn(`[SEARCH_EXPANSION] Booking #${booking.booking_number} reached 5m timeout without acceptance. Marking PARTNER_NOT_FOUND.`);
+                            logger.warn(`[SEARCH_EXPANSION] Booking #${booking.booking_number} attempt ${attempt}/${maxAttempts} reached 5m timeout without acceptance. Marking PARTNER_NOT_FOUND.`);
                             await prisma.booking.update({
                                 where: { id: booking.id },
                                 data: {
@@ -186,26 +206,33 @@ export class CronService {
                                         create: {
                                             status: 'PARTNER_NOT_FOUND',
                                             changed_by: 'SYSTEM',
-                                            notes: 'No partner accepted the booking within 5 minutes across 12 km radius'
+                                            notes: `No partner accepted on attempt ${attempt}/${maxAttempts} within 5 minutes across 12 km radius`
                                         }
                                     }
                                 }
                             });
 
-                            io.of('/customer').to(booking.customer_id).emit('booking:status_change', {
-                                bookingId: booking.id,
-                                status: 'PARTNER_NOT_FOUND',
-                                message: 'No professional is currently available. Please retry or schedule for later.'
-                            });
-                            io.of('/customer').to(booking.customer_id).emit('booking:not_found', {
+                            const timeoutPayload = {
                                 bookingId: booking.id,
                                 bookingNumber: booking.booking_number,
-                            });
+                                status: 'PARTNER_NOT_FOUND',
+                                attempt,
+                                maxAttempts,
+                                retryCount: booking.retry_count || 0,
+                                willAutoRetry,
+                                message: willAutoRetry
+                                    ? `No professional accepted on Attempt ${attempt} of ${maxAttempts}. Automatically retrying search shortly...`
+                                    : 'No partners are currently available nearby after 3 search attempts.',
+                            };
+
+                            io.of('/customer').to(booking.customer_id).emit('booking:status_change', timeoutPayload);
+                            io.of('/customer').to(booking.customer_id).emit('booking:status_update', timeoutPayload);
+                            io.of('/customer').to(booking.customer_id).emit('booking:not_found', timeoutPayload);
                             continue;
                         }
 
                         // 2. ALERT AT 3 MINUTES (180 SECONDS) -> MANUAL DISPATCH REQUIRED
-                        if (elapsedSeconds >= 180 && !logActions.has('ADMIN_MANUAL_DISPATCH_ALERT_3MIN')) {
+                        if (elapsedSeconds >= 180 && !recentLogActions.has('ADMIN_MANUAL_DISPATCH_ALERT_3MIN')) {
                             logger.info(`🚨 [MANUAL_DISPATCH] Booking #${booking.booking_number} unassigned after 3m! Emitting admin:manual_dispatch_required.`);
                             await prisma.bookingActivityLog.create({
                                 data: {
@@ -214,6 +241,7 @@ export class CronService {
                                     actor_id: 'SYSTEM',
                                     action: 'ADMIN_MANUAL_DISPATCH_ALERT_3MIN',
                                     details: {
+                                        attempt,
                                         elapsedSeconds: Math.round(elapsedSeconds),
                                         currentRadius,
                                         timestamp: new Date().toISOString()
@@ -246,6 +274,8 @@ export class CronService {
                                 bookingId: booking.id,
                                 wave: 4,
                                 currentRadius: 12.0,
+                                attempt,
+                                maxAttempts,
                                 message: 'Connecting with experts within 12 km (including technicians finishing nearby)...'
                             });
 
@@ -257,9 +287,14 @@ export class CronService {
                                     bookingNumber: booking.booking_number,
                                     service: { name: serviceName, category: serviceItem?.service?.category?.name || 'Home' },
                                     customer: { name: booking.customer.full_name },
+                                    address: booking.service_address,
                                     location: booking.service_address,
-                                    amount: booking.total_amount,
+                                    amount: Number(booking.total_amount),
+                                    price: Number(booking.total_amount),
+                                    durationMinutes,
+                                    durationHours,
                                     distance: partner.distance,
+                                    distanceKm: partner.distance,
                                     isWave4: true
                                 });
                             }
@@ -293,6 +328,8 @@ export class CronService {
                                 bookingId: booking.id,
                                 wave: 3,
                                 currentRadius: 8.0,
+                                attempt,
+                                maxAttempts,
                                 message: 'Broadening reach to 8 km...'
                             });
 
@@ -303,9 +340,14 @@ export class CronService {
                                     bookingNumber: booking.booking_number,
                                     service: { name: serviceName, category: serviceItem?.service?.category?.name || 'Home' },
                                     customer: { name: booking.customer.full_name },
+                                    address: booking.service_address,
                                     location: booking.service_address,
-                                    amount: booking.total_amount,
+                                    amount: Number(booking.total_amount),
+                                    price: Number(booking.total_amount),
+                                    durationMinutes,
+                                    durationHours,
                                     distance: partner.distance,
+                                    distanceKm: partner.distance,
                                 });
                             }
                             continue;
@@ -323,6 +365,8 @@ export class CronService {
                                 bookingId: booking.id,
                                 wave: 2,
                                 currentRadius: 5.0,
+                                attempt,
+                                maxAttempts,
                                 message: 'Expanding search to 5 km...'
                             });
 
@@ -333,9 +377,14 @@ export class CronService {
                                     bookingNumber: booking.booking_number,
                                     service: { name: serviceName, category: serviceItem?.service?.category?.name || 'Home' },
                                     customer: { name: booking.customer.full_name },
+                                    address: booking.service_address,
                                     location: booking.service_address,
-                                    amount: booking.total_amount,
+                                    amount: Number(booking.total_amount),
+                                    price: Number(booking.total_amount),
+                                    durationMinutes,
+                                    durationHours,
                                     distance: partner.distance,
+                                    distanceKm: partner.distance,
                                 });
                             }
                         }

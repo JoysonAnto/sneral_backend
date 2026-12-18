@@ -322,13 +322,17 @@ export class FcmService {
         serviceName: string,
         amount: number,
         distanceKm?: number,
+        address?: string,
+        durationHours?: number,
     ) {
         const token = await getTokenForUser(partnerUserId);
         if (!token) return;
-        const distanceText = distanceKm !== undefined ? ` (${distanceKm.toFixed(1)} km away)` : '';
+        const distanceText = distanceKm !== undefined ? ` • ${distanceKm.toFixed(1)} km away` : '';
+        const hoursText = durationHours ? ` • ${durationHours} hr${durationHours === 1 ? '' : 's'}` : '';
+        const addressText = address ? ` • ${address}` : '';
         await sendPushToToken(token, {
-            title: '🆕 New Job Available',
-            body: `${serviceName}${distanceText} – ₹${amount.toFixed(0)}. Tap to accept!`,
+            title: 'New Service Request',
+            body: `${serviceName}${hoursText}${distanceText} • ₹${amount.toFixed(0)}${addressText}`,
             data: {
                 type: 'NEW_BOOKING',
                 bookingId,
@@ -336,7 +340,11 @@ export class FcmService {
                 screen: 'JobDetail',
                 fullScreen: 'true', // Trigger Wake-up UI
                 price: amount.toString(),
-                category: serviceName
+                amount: amount.toString(),
+                category: serviceName,
+                ...(distanceKm !== undefined ? { distance: distanceKm.toFixed(1) } : {}),
+                ...(address ? { address } : {}),
+                ...(durationHours !== undefined ? { durationHours: String(durationHours) } : {}),
             },
             priority: 'high',
         });

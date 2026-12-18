@@ -198,6 +198,12 @@ router.post(
     bookingController.acceptBooking
 );
 
+router.post(
+    '/:id/retry-search',
+    authorize('CUSTOMER'),
+    bookingController.retrySearch
+);
+
 /**
  * @swagger
  * /bookings/{id}/reject:

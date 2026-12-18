@@ -56,12 +56,42 @@ export class ServiceController {
 
             // Upload any files provided in FormData to Cloudinary
             const uploadedFiles = (req as any).files || ((req as any).file ? [(req as any).file] : []);
+            let uploadedUrls: string[] = [];
             if (uploadedFiles && uploadedFiles.length > 0) {
-                const uploadedUrls = await Promise.all(
+                uploadedUrls = await Promise.all(
                     uploadedFiles.map((f: any) =>
                         CloudinaryService.uploadServiceImage(f.buffer, req.body.name || 'service')
                     )
                 );
+            }
+
+            if (req.body.imageOrder) {
+                try {
+                    const orderList = JSON.parse(req.body.imageOrder);
+                    if (Array.isArray(orderList)) {
+                        images = orderList
+                            .map((slot: string) => {
+                                const match = /^__NEW_FILE_(\d+)__$/.exec(String(slot));
+                                if (match) {
+                                    return uploadedUrls[Number(match[1])] || null;
+                                }
+                                return typeof slot === 'string' && slot.trim() ? slot.trim() : null;
+                            })
+                            .filter((u: string | null): u is string => Boolean(u));
+                        if (!imageUrl && images.length > 0) {
+                            imageUrl = images[0];
+                        }
+                    } else if (uploadedUrls.length > 0) {
+                        images = [...images, ...uploadedUrls];
+                        if (!imageUrl) imageUrl = uploadedUrls[0];
+                    }
+                } catch {
+                    if (uploadedUrls.length > 0) {
+                        images = [...images, ...uploadedUrls];
+                        if (!imageUrl) imageUrl = uploadedUrls[0];
+                    }
+                }
+            } else if (uploadedUrls.length > 0) {
                 images = [...images, ...uploadedUrls];
                 if (!imageUrl && uploadedUrls.length > 0) {
                     imageUrl = uploadedUrls[0];
@@ -170,16 +200,45 @@ export class ServiceController {
 
             // Upload any files provided in FormData to Cloudinary
             const uploadedFiles = (req as any).files || ((req as any).file ? [(req as any).file] : []);
+            let uploadedUrls: string[] = [];
             if (uploadedFiles && uploadedFiles.length > 0) {
-                const uploadedUrls = await Promise.all(
+                uploadedUrls = await Promise.all(
                     uploadedFiles.map((f: any) =>
                         CloudinaryService.uploadServiceImage(f.buffer, req.body.name || 'service_update')
                     )
                 );
+            }
+
+            if (req.body.imageOrder) {
+                try {
+                    const orderList = JSON.parse(req.body.imageOrder);
+                    if (Array.isArray(orderList)) {
+                        images = orderList
+                            .map((slot: string) => {
+                                const match = /^__NEW_FILE_(\d+)__$/.exec(String(slot));
+                                if (match) {
+                                    return uploadedUrls[Number(match[1])] || null;
+                                }
+                                return typeof slot === 'string' && slot.trim() ? slot.trim() : null;
+                            })
+                            .filter((u: string | null): u is string => Boolean(u));
+                        imageUrl = images.length > 0 ? images[0] : null;
+                    }
+                } catch {
+                    if (uploadedUrls.length > 0) {
+                        images = [...(images || []), ...uploadedUrls];
+                        if (!imageUrl && uploadedUrls.length > 0) {
+                            imageUrl = uploadedUrls[0];
+                        }
+                    }
+                }
+            } else if (uploadedUrls.length > 0) {
                 images = [...(images || []), ...uploadedUrls];
                 if (!imageUrl && uploadedUrls.length > 0) {
                     imageUrl = uploadedUrls[0];
                 }
+            } else if (images !== undefined && images.length === 0 && !imageUrl) {
+                imageUrl = null;
             }
 
             const categoryId = req.body.categoryId || req.body.category_id;
@@ -196,7 +255,7 @@ export class ServiceController {
             const updateData: any = {
                 ...req.body,
                 ...(categoryId && { categoryId, category_id: categoryId }),
-                ...(imageUrl && { imageUrl, image_url: imageUrl }),
+                ...(imageUrl !== undefined && { imageUrl, image_url: imageUrl }),
                 ...(images !== undefined && { images }),
                 ...(pricingModel !== undefined && { pricingModel, pricing_model: pricingModel }),
                 ...(unitLabel !== undefined && { unitLabel, unit_label: unitLabel }),
@@ -323,7 +382,8 @@ export class ServiceController {
 
     updateCategory = async (req: Request, res: Response, next: NextFunction) => {
         try {
-            let iconUrl = req.body.iconUrl || req.body.icon_url;
+            let iconUrl: string | null | undefined = req.body.iconUrl || req.body.icon_url;
+            const shouldClearIcon = req.body.clearIcon === 'true' || req.body.iconUrl === '' || req.body.icon_url === '';
 
             // If file uploaded, upload to Cloudinary
             if (req.file) {
@@ -331,11 +391,13 @@ export class ServiceController {
                     req.file.buffer,
                     req.body.name || 'category_update'
                 );
+            } else if (shouldClearIcon) {
+                iconUrl = null;
             }
 
             const updateData: any = {
                 ...req.body,
-                ...(iconUrl && { iconUrl }),
+                ...(iconUrl !== undefined && { iconUrl }),
                 ...(req.body.displayOrder !== undefined && { displayOrder: parseInt(req.body.displayOrder) }),
                 ...(req.body.display_order !== undefined && { displayOrder: parseInt(req.body.display_order) }),
                 ...(req.body.isActive !== undefined && {

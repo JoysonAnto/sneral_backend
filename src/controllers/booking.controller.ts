@@ -702,5 +702,17 @@ export class BookingController {
             next(error);
         }
     };
+
+    retrySearch = async (req: Request, res: Response, next: NextFunction) => {
+        try {
+            const updated = await this.bookingService.retryPartnerSearch(
+                req.params.id,
+                req.user!.userId
+            );
+            res.json(successResponse(updated, 'Partner search retried successfully'));
+        } catch (error) {
+            next(error);
+        }
+    };
 }
 

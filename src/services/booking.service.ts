@@ -469,12 +469,18 @@ export class BookingService {
 
             if (!booking) return;
 
+            const durationMinutes = booking.estimated_duration || 60;
+            const durationHours = Number((durationMinutes / 60).toFixed(1));
+            const attempt = ((booking as any).retry_count || 0) + 1;
+
             // Emit wave 1 socket event to customer
             const io = getIO();
             io.of('/customer').to(booking.customer_id).emit('booking:search_expanded', {
                 bookingId: booking.id,
                 wave: 1,
                 currentRadius: 2.0,
+                attempt,
+                maxAttempts: 3,
                 message: 'Searching for nearby experts within 2 km...'
             });
 
@@ -501,11 +507,16 @@ export class BookingService {
                         customer: {
                             name: (booking as any).contact_name || booking.customer.full_name,
                         },
+                        address: booking.service_address,
                         location: booking.service_address,
-                        amount: booking.total_amount,
+                        amount: Number(booking.total_amount),
+                        price: Number(booking.total_amount),
+                        durationMinutes,
+                        durationHours,
                         scheduledDate: booking.scheduled_date,
                         scheduledTime: booking.scheduled_time,
                         distance: partner.distance,
+                        distanceKm: partner.distance,
                         isScheduled: (booking as any).is_scheduled,
                         bookingType: (booking as any).booking_type === 'SCHEDULED' ? 'scheduled' : 'instant',
                         scheduledDateTime: (booking as any).scheduled_date_time
@@ -523,8 +534,8 @@ export class BookingService {
                     await this.notificationService.createNotification(
                         partner.user_id,
                         'NEW_BOOKING',
-                        'New Job Available',
-                        `New ${serviceItem.service.name} job available ${partner.distance ? `${partner.distance.toFixed(1)}km away` : 'nearby'}`,
+                        'New Service Request',
+                        `${serviceItem.service.name} (${durationHours} hrs) • ${partner.distance ? `${partner.distance.toFixed(1)} km away • ` : ''}₹${Number(booking.total_amount).toFixed(0)} • ${booking.service_address}`,
                         { bookingId: booking.id }
                     );
 
@@ -534,8 +545,10 @@ export class BookingService {
                         booking.id,
                         booking.booking_number,
                         serviceItem.service.name,
-                        booking.total_amount,
-                        partner.distance
+                        Number(booking.total_amount),
+                        partner.distance,
+                        booking.service_address,
+                        durationHours
                     ).catch(err => logger.warn('[FCM] notifyPartnerNewJob failed:', err));
 
                     logger.info(`Notified partner ${partner.user.full_name} about booking ${booking.booking_number}`);
@@ -575,12 +588,25 @@ export class BookingService {
                 },
                 partner: {
                     include: {
+                        category: {
+                            select: {
+                                id: true,
+                                name: true,
+                            },
+                        },
                         user: {
                             select: {
                                 id: true,
                                 email: true,
                                 full_name: true,
                                 phone_number: true,
+                                profile: {
+                                    select: {
+                                        avatar_url: true,
+                                        bio: true,
+                                        city: true,
+                                    },
+                                },
                             },
                         },
                     },
@@ -677,8 +703,28 @@ export class BookingService {
         b.isScheduled = b.is_scheduled;
         b.bookingType = b.booking_type === 'SCHEDULED' ? 'scheduled' : 'instant';
         b.scheduledDateTime = b.scheduled_date_time;
+        b.retryCount = b.retry_count || 0;
+        b.searchAttempt = (b.retry_count || 0) + 1;
+        b.maxSearchAttempts = 3;
+        b.workHours = Number(((b.estimated_duration || 60) / 60).toFixed(1));
+
+        const acceptedTimestamp = b.partner_accepted_at || b.partner_assigned_at || null;
+        b.partnerAcceptedAt = acceptedTimestamp;
+        b.arrivalPromiseMinutes = 30;
+        b.estimatedArrivalTime = acceptedTimestamp
+            ? new Date(new Date(acceptedTimestamp).getTime() + 30 * 60000).toISOString()
+            : null;
+        b.etaMinutes = b.estimatedArrivalTime
+            ? Math.max(0, Math.ceil((new Date(b.estimatedArrivalTime).getTime() - Date.now()) / 60000))
+            : null;
 
         if (b.partner) {
+            const partnerPhoto = b.partner.user?.profile?.avatar_url || null;
+            b.partner = {
+                ...b.partner,
+                photo: partnerPhoto,
+                rating: b.partner.avg_rating,
+            };
             b.service_partner = {
                 ...b.partner,
                 kycStatus: b.partner.kyc_status,
@@ -687,6 +733,47 @@ export class BookingService {
         }
 
         return b;
+    }
+
+    async retryPartnerSearch(bookingId: string, customerUserId: string) {
+        const booking = await prisma.booking.findUnique({
+            where: { id: bookingId },
+        });
+
+        if (!booking) {
+            throw new NotFoundError('Booking not found');
+        }
+        if (booking.customer_id !== customerUserId) {
+            throw new UnauthorizedError('Access denied');
+        }
+        if (!['SEARCHING_PARTNER', 'PARTNER_NOT_FOUND'].includes(booking.status)) {
+            throw new BadRequestError(`Cannot retry partner search when booking status is ${booking.status}`);
+        }
+        if ((booking.retry_count || 0) >= 2) {
+            throw new BadRequestError('Maximum of 3 partner search attempts reached');
+        }
+
+        const nextRetryCount = (booking.retry_count || 0) + 1;
+        await prisma.booking.update({
+            where: { id: bookingId },
+            data: {
+                retry_count: nextRetryCount,
+                current_search_radius: 2.0,
+            },
+        });
+
+        await this.findAndNotifyPartners(bookingId);
+
+        const updated = await this.getBookingById(bookingId, customerUserId, 'CUSTOMER');
+        const io = getIO();
+        io.of('/customer').to(customerUserId).emit('booking:retry_started', {
+            bookingId,
+            status: 'SEARCHING_PARTNER',
+            attempt: nextRetryCount + 1,
+            maxAttempts: 3,
+        });
+
+        return updated;
     }
 
     async getAllBookings(filters: any, userId: string, userRole: string) {
