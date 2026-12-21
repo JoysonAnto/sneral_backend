@@ -46,4 +46,16 @@ describe('Platform polish, Cloudflare TURN, retry waves, cropper ordering, and S
         expect(errMiddleware).toContain('_profiler|wp-admin|wp-login');
         expect(errMiddleware).toContain('err instanceof URIError');
     });
+
+    it('exposes startedAt/hourlyRate for live Customer timer and notifies Partner on customer hour extension', () => {
+        const bookingService = readSrc('services/booking.service.ts');
+        const trackingController = readSrc('controllers/location-tracking.controller.ts');
+        const fcmService = readSrc('services/fcm.service.ts');
+        expect(bookingService).toContain('b.startedAt = b.started_at || null');
+        expect(bookingService).toContain('this.resolveBookingHourlyRate(b)');
+        expect(bookingService).toContain('notifyPartnerHoursExtended');
+        expect(trackingController).toContain('startedAt: (booking as any).started_at || null');
+        expect(trackingController).toContain('hourlyRate: (booking as any).hourly_rate ?? null');
+        expect(fcmService).toContain('async notifyPartnerHoursExtended(');
+    });
 });

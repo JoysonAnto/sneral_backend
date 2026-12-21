@@ -706,6 +706,13 @@ export class BookingService {
         b.retryCount = b.retry_count || 0;
         b.searchAttempt = (b.retry_count || 0) + 1;
         b.maxSearchAttempts = 3;
+        b.startedAt = b.started_at || null;
+        b.estimatedDuration = b.estimated_duration ?? 60;
+        b.extraHours = b.extra_hours ?? 0;
+        b.extraHoursAmount = b.extra_hours_amount ?? 0;
+        b.hourlyRate = (typeof b.hourly_rate === 'number' && b.hourly_rate > 0)
+            ? Number(b.hourly_rate)
+            : this.resolveBookingHourlyRate(b);
         b.workHours = Number(((b.estimated_duration || 60) / 60).toFixed(1));
 
         const acceptedTimestamp = b.partner_accepted_at || b.partner_assigned_at || null;
@@ -1924,6 +1931,8 @@ export class BookingService {
                 total_amount: newTotalAmount,
                 remainingAmount: newRemainingAmount,
                 remaining_amount: newRemainingAmount,
+                startedAt: updated.started_at,
+                started_at: updated.started_at,
                 paymentStatus: updated.payment_status,
                 payment_status: updated.payment_status,
             };
@@ -1939,6 +1948,7 @@ export class BookingService {
         }
 
         try {
+            const addedByCustomer = userRole === 'CUSTOMER';
             await this.notificationService.createNotification(
                 booking.customer_id,
                 'BOOKING_UPDATED',
@@ -1946,6 +1956,27 @@ export class BookingService {
                 `Extra ${hours} hr${hours > 1 ? 's' : ''} added (+₹${extraCharge.toFixed(0)}). Updated invoice total: ₹${newTotalAmount.toFixed(0)}.`,
                 { bookingId, addedHours: hours, extraCharge, newTotalAmount }
             );
+
+            const partnerUserId = (booking as any).partner?.user_id;
+            if (partnerUserId && addedByCustomer) {
+                await this.notificationService.createNotification(
+                    partnerUserId,
+                    'BOOKING_UPDATED',
+                    `+${hours} Hour${hours > 1 ? 's' : ''} Added by Customer`,
+                    `Booking #${booking.booking_number} extended by ${hours} hr${hours > 1 ? 's' : ''} (+₹${extraCharge.toFixed(0)}). Updated total: ₹${newTotalAmount.toFixed(0)}.`,
+                    { bookingId, addedHours: hours, extraCharge, newTotalAmount }
+                );
+                fcmService
+                    .notifyPartnerHoursExtended(
+                        partnerUserId,
+                        bookingId,
+                        booking.booking_number,
+                        hours,
+                        extraCharge,
+                        newTotalAmount
+                    )
+                    .catch((err) => logger.warn('[FCM] notifyPartnerHoursExtended failed:', err));
+            }
         } catch (notifErr) {
             logger.warn(`Failed sending hours extension notification for ${bookingId}:`, notifErr);
         }
@@ -1958,6 +1989,7 @@ export class BookingService {
             extraHours: newExtraHours,
             extraHoursAmount: newExtraHoursAmount,
             estimatedDuration: newEstimatedDuration,
+            startedAt: updated.started_at,
             totalAmount: newTotalAmount,
             remainingAmount: newRemainingAmount,
             paymentStatus: updated.payment_status,

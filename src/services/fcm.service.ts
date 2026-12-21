@@ -367,6 +367,33 @@ export class FcmService {
         });
     }
 
+    /** Partner: extra hours added to active booking (e.g. extended by customer) */
+    async notifyPartnerHoursExtended(
+        partnerUserId: string,
+        bookingId: string,
+        bookingNumber: string,
+        addedHours: number,
+        extraCharge: number,
+        newTotalAmount: number,
+    ) {
+        const token = await getTokenForUser(partnerUserId);
+        if (!token) return;
+        await sendPushToToken(token, {
+            title: `⏱️ +${addedHours} Hour${addedHours > 1 ? 's' : ''} Added by Customer`,
+            body: `Booking #${bookingNumber} extended by ${addedHours} hr${addedHours > 1 ? 's' : ''} (+₹${extraCharge.toFixed(0)}). Updated total: ₹${newTotalAmount.toFixed(0)}.`,
+            data: {
+                type: 'BOOKING_HOURS_EXTENDED',
+                bookingId,
+                bookingNumber,
+                addedHours: String(addedHours),
+                extraCharge: String(extraCharge),
+                newTotalAmount: String(newTotalAmount),
+                screen: 'ActiveTimer',
+            },
+            priority: 'high',
+        });
+    }
+
     /** Partner: booking cancelled by customer / admin */
     async notifyPartnerBookingCancelled(
         partnerUserId: string,
