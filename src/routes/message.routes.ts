@@ -33,7 +33,20 @@ router.post(
 // [POST] /api/v1/messages/upload
 router.post(
     '/upload',
-    chatUpload.single('file'),
+    (req, res, next) => {
+        chatUpload.single('file')(req, res, (err: any) => {
+            if (!err) return next();
+            const message =
+                err?.code === 'LIMIT_FILE_SIZE'
+                    ? 'Attachment is too large. Maximum allowed size is 20MB.'
+                    : err?.message || 'Invalid attachment file.';
+            return res.status(400).json({
+                success: false,
+                error: { code: 'INVALID_UPLOAD', message },
+                message,
+            });
+        });
+    },
     messageController.uploadAttachment
 );
 

@@ -11,7 +11,20 @@ export class AuthController {
 
     register = async (req: Request, res: Response, next: NextFunction) => {
         try {
-            const { email, password, fullName, phoneNumber, role, categoryId, businessName, businessType } = req.body;
+            const {
+                email,
+                password,
+                fullName,
+                phoneNumber,
+                role,
+                categoryId,
+                skillCategories,
+                skill_categories,
+                serviceIds,
+                businessName,
+                businessType,
+                referralCode,
+            } = req.body;
             const result = await this.authService.register({
                 email,
                 password,
@@ -19,8 +32,11 @@ export class AuthController {
                 phoneNumber,
                 role,
                 categoryId,
+                skillCategories: skillCategories || skill_categories,
+                serviceIds,
                 businessName,
                 businessType,
+                referralCode,
             });
             return res.status(201).json(successResponse(result, result.message));
         } catch (error) {

@@ -260,7 +260,12 @@ export class AdminService {
     async getPendingPartners() {
         const [pendingServicePartners, pendingBusinessPartners] = await Promise.all([
             prisma.servicePartner.findMany({
-                where: { kyc_status: 'PENDING_VERIFICATION' },
+                where: {
+                    OR: [
+                        { kyc_status: 'PENDING_VERIFICATION' },
+                        { pending_categories: { isEmpty: false }, identity_kyc_approved: true },
+                    ],
+                },
                 include: {
                     user: {
                         select: {
@@ -269,8 +274,13 @@ export class AdminService {
                             phone_number: true,
                         }
                     },
-                    kyc_documents: true,
-                }
+                    category: { select: { id: true, name: true } },
+                    kyc_documents: {
+                        include: { category: { select: { id: true, name: true } } },
+                        orderBy: { created_at: 'desc' },
+                    },
+                },
+                orderBy: { updated_at: 'desc' },
             }),
             prisma.businessPartner.findMany({
                 where: { kyc_status: 'PENDING_VERIFICATION' },
@@ -287,8 +297,39 @@ export class AdminService {
             }),
         ]);
 
+        // Resolve category names for approved/pending category arrays
+        const allCatIds = Array.from(
+            new Set(
+                pendingServicePartners.flatMap((p: any) => [
+                    ...(p.approved_categories || []),
+                    ...(p.pending_categories || []),
+                    ...(p.skill_categories || []),
+                    p.category_id,
+                ]).filter(Boolean)
+            )
+        ) as string[];
+        const catRows = allCatIds.length > 0
+            ? await prisma.category.findMany({
+                where: { id: { in: allCatIds } },
+                select: { id: true, name: true },
+            })
+            : [];
+        const catMap = new Map(catRows.map(c => [c.id, c]));
+
+        const enrichedServicePartners = pendingServicePartners.map((p: any) => {
+            const approvedIds = Array.from(new Set((p.approved_categories || []).filter(Boolean))) as string[];
+            const pendingIds = Array.from(new Set((p.pending_categories || []).filter(Boolean))) as string[];
+            const isCategoryUpgrade = Boolean(p.identity_kyc_approved) && pendingIds.length > 0;
+            return {
+                ...p,
+                verification_type: isCategoryUpgrade ? 'CATEGORY_UPGRADE' : 'INITIAL_KYC',
+                approvedCategoryDetails: approvedIds.map(id => catMap.get(id) || { id, name: id }),
+                pendingCategoryDetails: pendingIds.map(id => catMap.get(id) || { id, name: id }),
+            };
+        });
+
         return {
-            servicePartners: pendingServicePartners,
+            servicePartners: enrichedServicePartners,
             businessPartners: pendingBusinessPartners,
         };
     }

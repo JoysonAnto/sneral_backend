@@ -1,8 +1,12 @@
+import fs from 'fs';
 import { Request, Response, NextFunction } from 'express';
 import { MessageService } from '../services/message.service';
 import { successResponse } from '../utils/response';
 import { verifyBookingCommunicationAccess } from '../services/communication-auth.service';
 import { BadRequestError } from '../utils/errors';
+import cloudinaryService from '../services/cloudinary.service';
+import { getIO } from '../socket/socket.server';
+import { NotificationService } from '../services/notification.service';
 
 export class MessageController {
     private messageService: MessageService;
@@ -97,6 +101,13 @@ export class MessageController {
                 durationSeconds,
                 duration_seconds,
                 location,
+                caption,
+                proofType,
+                proof_type,
+                delayReason,
+                delay_reason,
+                delayEtaMinutes,
+                delay_eta_minutes,
             } = req.body;
 
             const conversationId = bookingId || req.params.id;
@@ -112,10 +123,18 @@ export class MessageController {
 
             const resolvedFileUrl = fileUrl || file_url || audioUrl || audio_url || undefined;
             const resolvedDuration = durationSeconds ?? duration_seconds ?? undefined;
+            const resolvedProofType = proofType || proof_type || undefined;
+            const resolvedDelayReason = delayReason || delay_reason || undefined;
+            const parsedEta = delayEtaMinutes ?? delay_eta_minutes;
+            const resolvedDelayEta =
+                parsedEta !== undefined && parsedEta !== null && String(parsedEta).trim() !== ''
+                    ? Number(parsedEta)
+                    : undefined;
+            const resolvedCaption = caption ? String(caption).trim() : undefined;
             const resolvedContentType =
                 contentType ||
                 content_type ||
-                (location ? 'location' : resolvedFileUrl && (audioUrl || audio_url) ? 'voice' : 'text');
+                (location ? 'location' : resolvedFileUrl && (audioUrl || audio_url) ? 'voice' : resolvedFileUrl ? 'image' : 'text');
 
             let resolvedText = String(text || '').trim();
             if (!resolvedText && location) {
@@ -124,7 +143,13 @@ export class MessageController {
                 if (resolvedContentType === 'voice' || resolvedContentType === 'audio') {
                     resolvedText = `$$AUDIO:${JSON.stringify({ audioUrl: resolvedFileUrl, duration: resolvedDuration })}`;
                 } else if (resolvedContentType === 'image') {
-                    resolvedText = `$$IMAGE:${JSON.stringify({ imageUrl: resolvedFileUrl })}`;
+                    resolvedText = `$$IMAGE:${JSON.stringify({
+                        imageUrl: resolvedFileUrl,
+                        ...(resolvedCaption ? { caption: resolvedCaption } : {}),
+                        ...(resolvedProofType ? { proofType: resolvedProofType } : {}),
+                        ...(resolvedDelayReason ? { delayReason: resolvedDelayReason } : {}),
+                        ...(resolvedDelayEta !== undefined && !Number.isNaN(resolvedDelayEta) ? { delayEtaMinutes: resolvedDelayEta } : {}),
+                    })}`;
                 } else {
                     resolvedText = 'Sent an attachment';
                 }
@@ -143,6 +168,18 @@ export class MessageController {
                 resolvedFileUrl,
                 resolvedDuration !== undefined ? Number(resolvedDuration) : undefined
             );
+
+            if (resolvedProofType === 'DISPATCH_DELAY') {
+                await this.emitDispatchDelayProofEvents({
+                    bookingId: conversationId,
+                    customerUserId: ctx.peerUserId,
+                    bookingNumber: ctx.booking?.booking_number,
+                    imageUrl: resolvedFileUrl,
+                    caption: resolvedCaption,
+                    delayReason: resolvedDelayReason,
+                    delayEtaMinutes: resolvedDelayEta,
+                });
+            }
 
             return res.status(201).json(successResponse(message, 'Message sent successfully'));
         } catch (error) {
@@ -177,10 +214,69 @@ export class MessageController {
         }
     };
 
+    private async emitDispatchDelayProofEvents(params: {
+        bookingId: string;
+        customerUserId: string;
+        bookingNumber?: string;
+        imageUrl?: string;
+        caption?: string;
+        delayReason?: string;
+        delayEtaMinutes?: number;
+    }) {
+        try {
+            const payload = {
+                bookingId: params.bookingId,
+                bookingNumber: params.bookingNumber,
+                imageUrl: params.imageUrl || null,
+                caption: params.caption || null,
+                delayReason: params.delayReason || 'Transit delay',
+                delayEtaMinutes:
+                    typeof params.delayEtaMinutes === 'number' && !Number.isNaN(params.delayEtaMinutes)
+                        ? params.delayEtaMinutes
+                        : null,
+                reportedAt: new Date().toISOString(),
+            };
+            try {
+                const io = getIO();
+                io.of('/customer').to(params.customerUserId).emit('booking:dispatch_delay_reported', payload);
+                io.of('/customer').to(`booking:${params.bookingId}`).emit('booking:dispatch_delay_reported', payload);
+                io.of('/customer').to(`user:${params.customerUserId}`).emit('booking:dispatch_delay_reported', payload);
+            } catch {}
+
+            const etaText = payload.delayEtaMinutes ? ` (est. +${payload.delayEtaMinutes} min)` : '';
+            const detailText = payload.caption ? ` — ${payload.caption}` : '';
+            await new NotificationService().createNotification(
+                params.customerUserId,
+                'GENERAL',
+                'Partner Shared Dispatch Delay Proof',
+                `Order ${params.bookingNumber ? `#${params.bookingNumber}` : ''}: ${payload.delayReason}${etaText}${detailText}`.trim(),
+                {
+                    bookingId: params.bookingId,
+                    type: 'DISPATCH_DELAY_PROOF',
+                    delayReason: payload.delayReason,
+                    delayEtaMinutes: payload.delayEtaMinutes,
+                    imageUrl: payload.imageUrl,
+                }
+            );
+        } catch (err) {
+            console.warn('Failed to emit dispatch delay proof event:', err);
+        }
+    }
+
     // [POST] /api/v1/messages/upload
     uploadAttachment = async (req: Request, res: Response, next: NextFunction) => {
         try {
-            const { bookingId, type } = req.body;
+            const {
+                bookingId,
+                type,
+                caption,
+                proofType,
+                proof_type,
+                delayReason,
+                delay_reason,
+                delayEtaMinutes,
+                delay_eta_minutes,
+            } = req.body;
             const file = req.file;
 
             if (!bookingId) {
@@ -197,11 +293,55 @@ export class MessageController {
                 requireActiveBooking: true,
             });
 
-            const fileUrl = (file as any).path || (file as any).secure_url || `/uploads/chat/${file.filename}`;
             const resolvedType = type || (file.mimetype?.startsWith('image/') ? 'image' : 'file');
+
+            // Resolve durable public URL: Cloudinary first when configured for images, else /uploads/chat/<filename> (never expose local OS file.path)
+            let fileUrl = (file as any).secure_url || (file.filename ? `/uploads/chat/${file.filename}` : '');
+            if (
+                !((file as any).secure_url) &&
+                resolvedType === 'image' &&
+                process.env.CLOUDINARY_CLOUD_NAME &&
+                process.env.CLOUDINARY_API_KEY &&
+                process.env.CLOUDINARY_API_SECRET
+            ) {
+                try {
+                    const buffer = (file as any).buffer || (file.path ? await fs.promises.readFile(file.path) : null);
+                    if (buffer) {
+                        const uploaded = await cloudinaryService.uploadImage(buffer, 'snearal/chat');
+                        if (uploaded?.secureUrl) {
+                            fileUrl = uploaded.secureUrl;
+                            if (file.path) {
+                                fs.promises.unlink(file.path).catch(() => {});
+                            }
+                        }
+                    }
+                } catch (cloudErr) {
+                    console.warn('[CHAT_UPLOAD] Cloudinary fallback to local static upload:', cloudErr);
+                }
+            }
+
+            if (!fileUrl) {
+                throw new BadRequestError('Could not determine uploaded file URL');
+            }
+
+            const resolvedProofType = proofType || proof_type || undefined;
+            const resolvedDelayReason = delayReason || delay_reason || undefined;
+            const parsedEta = delayEtaMinutes ?? delay_eta_minutes;
+            const resolvedDelayEta =
+                parsedEta !== undefined && parsedEta !== null && String(parsedEta).trim() !== ''
+                    ? Number(parsedEta)
+                    : undefined;
+            const resolvedCaption = caption ? String(caption).trim() : undefined;
+
             const contentText =
                 resolvedType === 'image'
-                    ? `$$IMAGE:${JSON.stringify({ imageUrl: fileUrl })}`
+                    ? `$$IMAGE:${JSON.stringify({
+                        imageUrl: fileUrl,
+                        ...(resolvedCaption ? { caption: resolvedCaption } : {}),
+                        ...(resolvedProofType ? { proofType: resolvedProofType } : {}),
+                        ...(resolvedDelayReason ? { delayReason: resolvedDelayReason } : {}),
+                        ...(resolvedDelayEta !== undefined && !Number.isNaN(resolvedDelayEta) ? { delayEtaMinutes: resolvedDelayEta } : {}),
+                    })}`
                     : `Sent a ${resolvedType}`;
 
             const message = await this.messageService.sendMessage(
@@ -213,7 +353,19 @@ export class MessageController {
                 fileUrl
             );
 
-            return res.status(201).json(successResponse(message, 'Attachment uploaded and sent'));
+            if (resolvedProofType === 'DISPATCH_DELAY') {
+                await this.emitDispatchDelayProofEvents({
+                    bookingId,
+                    customerUserId: ctx.peerUserId,
+                    bookingNumber: ctx.booking?.booking_number,
+                    imageUrl: fileUrl,
+                    caption: resolvedCaption,
+                    delayReason: resolvedDelayReason,
+                    delayEtaMinutes: resolvedDelayEta,
+                });
+            }
+
+            return res.status(201).json(successResponse({ ...message, url: fileUrl }, 'Attachment uploaded and sent'));
         } catch (error) {
             return next(error);
         }

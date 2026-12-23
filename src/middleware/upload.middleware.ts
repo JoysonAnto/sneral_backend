@@ -116,18 +116,59 @@ const chatStorage = multer.diskStorage({
     },
 });
 
-const chatFileFilter = (_req: Request, file: Express.Multer.File, cb: multer.FileFilterCallback) => {
-    const allowedTypes = [
-        'image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif', 'image/heic', 'image/heif',
-        'application/pdf',
-        'video/mp4', 'video/mpeg', 'video/quicktime',
-        'audio/mpeg', 'audio/wav', 'audio/ogg'
-    ];
+const CHAT_ALLOWED_MIME_TYPES = new Set([
+    'image/jpeg',
+    'image/jpg',
+    'image/png',
+    'image/webp',
+    'image/gif',
+    'image/heic',
+    'image/heif',
+    'application/pdf',
+    'video/mp4',
+    'video/mpeg',
+    'video/quicktime',
+    'audio/mpeg',
+    'audio/mp3',
+    'audio/mp4',
+    'audio/m4a',
+    'audio/x-m4a',
+    'audio/wav',
+    'audio/ogg',
+]);
 
-    if (allowedTypes.includes(file.mimetype)) {
+const CHAT_ALLOWED_EXTENSIONS = new Set([
+    '.jpg',
+    '.jpeg',
+    '.png',
+    '.webp',
+    '.gif',
+    '.heic',
+    '.heif',
+    '.pdf',
+    '.mp4',
+    '.mov',
+    '.mpeg',
+    '.mp3',
+    '.m4a',
+    '.wav',
+    '.ogg',
+]);
+
+const chatFileFilter = (_req: Request, file: Express.Multer.File, cb: multer.FileFilterCallback) => {
+    const mime = String(file.mimetype || '').toLowerCase().trim();
+    const ext = path.extname(String(file.originalname || '')).toLowerCase();
+
+    // Android / React Native pickers sometimes label valid photos as application/octet-stream or image/*
+    const isGenericMime = !mime || mime === 'application/octet-stream' || mime === 'image/*';
+    if (CHAT_ALLOWED_MIME_TYPES.has(mime) || (isGenericMime && CHAT_ALLOWED_EXTENSIONS.has(ext))) {
         cb(null, true);
     } else {
-        cb(new Error(`Invalid file type: ${file.mimetype}. Supported: JPG, PNG, WEBP, GIF, HEIC, PDF, MP4, MP3, WAV.`));
+        cb(
+            new Error(
+                `Invalid file type: ${file.mimetype || ext || 'unknown'}. Supported: JPG, PNG, WEBP, GIF, HEIC, PDF, MP4, MP3, M4A, WAV.`
+            )
+        );
     }
 };
 

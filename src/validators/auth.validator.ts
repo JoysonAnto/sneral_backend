@@ -42,6 +42,14 @@ export const registerValidator = [
         .optional()
         .isString()
         .withMessage('Invalid categoryId'),
+    body('skillCategories')
+        .optional()
+        .isArray()
+        .withMessage('skillCategories must be an array'),
+    body('serviceIds')
+        .optional()
+        .isArray()
+        .withMessage('serviceIds must be an array'),
     body('businessName')
         .optional()
         .trim(),

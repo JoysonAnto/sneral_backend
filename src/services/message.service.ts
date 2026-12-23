@@ -13,7 +13,19 @@ const formatPreviewText = (content: string, contentType: string): string => {
     }
     if (content.startsWith('$$AUDIO:') || contentType === 'voice' || contentType === 'audio') return '🎤 Voice Message';
     if (content.startsWith('$$LOCATION:') || contentType === 'location') return '📍 Shared Location';
-    if (content.startsWith('$$IMAGE:') || contentType === 'image') return '📷 Photo';
+    if (content.startsWith('$$IMAGE:') || contentType === 'image') {
+        if (content.startsWith('$$IMAGE:')) {
+            try {
+                const parsed = JSON.parse(content.substring(8));
+                if (parsed?.proofType === 'DISPATCH_DELAY') {
+                    const reason = parsed.delayReason || 'Dispatch delay update';
+                    return `⏱️ Delay Proof: ${reason}`;
+                }
+                if (parsed?.caption) return `📷 ${parsed.caption}`;
+            } catch {}
+        }
+        return '📷 Photo';
+    }
     return content;
 };
 

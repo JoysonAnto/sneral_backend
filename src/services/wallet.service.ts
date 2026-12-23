@@ -98,7 +98,13 @@ export class WalletService {
             }
         });
 
-        const { maxPromoPercent, kycRequired } = await this.getPromoUsageConfig();
+        const [{ maxPromoPercent, kycRequired }, earningsConfig] = await Promise.all([
+            this.getPromoUsageConfig(),
+            (async () => {
+                const { PlatformSettingsService } = await import('./platform-settings.service');
+                return new PlatformSettingsService().getEarningsConfig();
+            })(),
+        ]);
         const promoBalance = (wallet as any).promo_balance ?? 0;
         const withdrawableBalance = (wallet as any).withdrawable_balance ?? Math.max(0, wallet.balance - promoBalance);
         const availableWithdrawableBalance = this.getAvailableWithdrawable({
@@ -113,6 +119,9 @@ export class WalletService {
             promoBalance,
             availableWithdrawableBalance,
             promoMaxUsagePercent: maxPromoPercent,
+            bookingAdvancePercent: earningsConfig.bookingAdvancePercent,
+            customerGstEnabled: earningsConfig.customerGstEnabled,
+            customerGstRate: earningsConfig.customerGstRate,
             currency: 'INR',
             lockedBalance: wallet.locked_balance,
             onHoldBalance: (wallet as any).on_hold_balance || 0,
@@ -128,16 +137,7 @@ export class WalletService {
             kycPanLast4: (user as any)?.kyc_pan_last4 || null,
             kycVerifiedName: (user as any)?.kyc_verified_name || null,
             hasPhoneNumber: Boolean(user?.phone_number && user.phone_number.trim().length >= 8),
-            transactions: transactions.map(t => ({
-                id: t.id,
-                type: t.type,
-                category: (t as any).category,
-                status: (t as any).status,
-                amount: t.amount,
-                description: t.description,
-                createdAt: t.created_at,
-                metadata: (t as any).metadata,
-            })),
+            transactions: await this.enrichTransactionsWithBookingDetails(transactions),
         };
     }
 
@@ -662,19 +662,10 @@ export class WalletService {
             prisma.transaction.count({ where }),
         ]);
 
+        const enrichedTransactions = await this.enrichTransactionsWithBookingDetails(transactions);
+
         return {
-            transactions: transactions.map(t => ({
-                id: t.id,
-                type: t.type,
-                category: (t as any).category,
-                status: (t as any).status,
-                amount: t.amount,
-                description: t.description,
-                balanceBefore: t.balance_before,
-                balanceAfter: t.balance_after,
-                createdAt: t.created_at,
-                metadata: (t as any).metadata,
-            })),
+            transactions: enrichedTransactions,
             pagination: {
                 page: safePage,
                 limit: safeLimit,
@@ -683,74 +674,385 @@ export class WalletService {
         };
     }
 
+    async getTransactionById(userId: string, transactionId: string) {
+        const tx = await prisma.transaction.findFirst({
+            where: { id: transactionId, user_id: userId },
+        });
+        if (!tx) {
+            throw new NotFoundError('Transaction not found');
+        }
+        const [enriched] = await this.enrichTransactionsWithBookingDetails([tx]);
+        return enriched;
+    }
+
+    private async enrichTransactionsWithBookingDetails(transactions: any[]) {
+        if (!transactions || transactions.length === 0) return [];
+
+        const bookingIds = Array.from(
+            new Set(transactions.map(t => t.booking_id).filter(Boolean))
+        ) as string[];
+
+        const bookingMap = new Map<string, any>();
+        let earningsConfig: any = null;
+
+        if (bookingIds.length > 0) {
+            const { PlatformSettingsService } = await import('./platform-settings.service');
+            const [bookings, config] = await Promise.all([
+                prisma.booking.findMany({
+                    where: { id: { in: bookingIds } },
+                    include: {
+                        items: { include: { service: true, package: true } },
+                        business_partner: true,
+                    },
+                }),
+                new PlatformSettingsService().getEarningsConfig(),
+            ]);
+            earningsConfig = config;
+            bookings.forEach(b => bookingMap.set(b.id, b));
+        }
+
+        const { buildNormalizedBookingFinancials } = await import('../utils/financials');
+
+        return transactions.map((t: any) => {
+            const existingMeta = (t.metadata && typeof t.metadata === 'object') ? t.metadata : null;
+            const linkedBooking = t.booking_id ? bookingMap.get(t.booking_id) : null;
+            let computedMeta = existingMeta;
+
+            if (linkedBooking && earningsConfig) {
+                const fin = buildNormalizedBookingFinancials(linkedBooking, earningsConfig);
+                const serviceName = linkedBooking.items?.[0]?.service?.name || existingMeta?.serviceName || 'Home Service';
+                computedMeta = {
+                    bookingId: linkedBooking.id,
+                    bookingNumber: linkedBooking.booking_number,
+                    serviceName,
+                    bookedHours: fin.bookedHours,
+                    extraHours: fin.extraHours,
+                    totalHours: fin.totalHours,
+                    estimatedDurationMinutes: fin.estimatedDuration,
+                    actualDurationMinutes: fin.actualDurationMinutes,
+                    actualHoursFormatted: fin.actualHoursFormatted,
+                    customerPaid: fin.totalAmount,
+                    baseServiceAmount: fin.baseServiceAmount,
+                    extraHoursAmount: fin.extraHoursAmount,
+                    materialCost: fin.materialCost,
+                    overtimeCharge: fin.overtimeCharge,
+                    customerGstAmount: fin.customerGstAmount,
+                    discountAmount: fin.discountAmount,
+                    platformCommissionRate: fin.platformCommissionRate,
+                    platformCommission: fin.platformCommissionAmount,
+                    gstOnCommission: Number(linkedBooking.gst_amount || 0),
+                    tdsRate: fin.tdsRate,
+                    tdsAmount: fin.tdsAmount,
+                    partnerShareRate: fin.partnerShareRate,
+                    partnerNetEarning: existingMeta?.partnerNetEarning ?? t.amount ?? fin.partnerNetEarning,
+                    ...existingMeta,
+                };
+            }
+
+            return {
+                id: t.id,
+                type: t.type,
+                category: t.category,
+                status: t.status,
+                amount: t.amount,
+                description: t.description,
+                bookingId: t.booking_id || null,
+                booking_id: t.booking_id || null,
+                balanceBefore: t.balance_before,
+                balanceAfter: t.balance_after,
+                createdAt: t.created_at,
+                metadata: computedMeta,
+            };
+        });
+    }
+
+    private async getBookingSplitContext(booking: any) {
+        const { PlatformSettingsService } = await import('./platform-settings.service');
+        const settingsService = new PlatformSettingsService();
+        const earningsConfig = await settingsService.getEarningsConfig();
+
+        let commissionRateOverride: number | undefined;
+        const businessPartnerId = booking.business_partner_id;
+        if (businessPartnerId) {
+            const bp = await prisma.businessPartner.findUnique({ where: { id: businessPartnerId } });
+            if (bp) commissionRateOverride = bp.commission_rate;
+        }
+
+        const partnerId = booking.partner?.id;
+        const bpId = businessPartnerId || booking.partner?.business_partner_id;
+        let bpSplitRate: number | undefined;
+        if (partnerId && bpId) {
+            const association = await prisma.partnerAssociation.findFirst({
+                where: { service_partner_id: partnerId, business_partner_id: bpId }
+            });
+            bpSplitRate = association ? (association.commission_split / 100) : 0.20;
+        }
+
+        return { earningsConfig, commissionRateOverride, bpId, bpSplitRate };
+    }
+
+    /**
+     * Immediately credit Partner (85%) and Platform (15%) when Customer pays a
+     * Pause/Hold milestone for already completed work hours (from the remaining 70% pool).
+     */
+    async distributeMilestoneEarnings(milestoneId: string) {
+        const milestone = await (prisma as any).bookingPauseMilestone?.findUnique?.({
+            where: { id: milestoneId },
+            include: {
+                booking: {
+                    include: {
+                        items: { include: { service: true, package: true } },
+                        partner: { include: { user: true, business_partner: true } },
+                        customer: true,
+                        business_partner: true,
+                    },
+                },
+            },
+        });
+
+        if (!milestone || !milestone.booking) {
+            throw new NotFoundError('Hold milestone not found');
+        }
+        if (milestone.partner_payout_distributed) {
+            return { alreadyDistributed: true };
+        }
+        const milestonePaid = Number(milestone.paid_amount || milestone.session_amount || 0);
+        if (milestone.payment_status !== 'COMPLETED' || milestonePaid <= 0) {
+            return null;
+        }
+
+        const booking = milestone.booking as any;
+        const { calculateEarningsSplit } = await import('../utils/financials');
+        const { earningsConfig, commissionRateOverride, bpId, bpSplitRate } = await this.getBookingSplitContext(booking);
+
+        const bookingTotal = Number(booking.total_amount || 0);
+        const bookingCustGst = Number(booking.customer_gst_amount || 0);
+        const customerGstOnMilestone = bookingTotal > 0 && bookingCustGst > 0
+            ? parseFloat((milestonePaid * (bookingCustGst / bookingTotal)).toFixed(2))
+            : 0;
+
+        const split = calculateEarningsSplit({
+            totalAmount: milestonePaid,
+            materialCost: 0,
+            customerGstAmount: customerGstOnMilestone,
+            commissionRateOverride,
+            businessPartnerSplitRate: bpSplitRate,
+            config: earningsConfig,
+        });
+
+        const superAdmin = await prisma.user.findFirst({ where: { role: 'SUPER_ADMIN' } });
+        if (!superAdmin) throw new Error('Super Admin not found');
+
+        const servicePartnerUser = booking.partner?.user;
+        const businessPartnerUser = booking.business_partner?.user || booking.partner?.business_partner?.user;
+        const serviceName = booking.items?.[0]?.service?.name || 'Home Service';
+
+        let distributedNow = false;
+        await prisma.$transaction(async (tx) => {
+            const claimed = await (tx as any).bookingPauseMilestone.updateMany({
+                where: { id: milestoneId, partner_payout_distributed: false },
+                data: {
+                    partner_payout_distributed: true,
+                    partner_share_amount: split.partnerNetEarning,
+                    platform_commission_amount: split.platformCommission,
+                    gst_amount: split.gstOnCommission,
+                    tds_amount: split.tdsAmount,
+                },
+            });
+            if (!claimed || claimed.count === 0) return;
+            distributedNow = true;
+
+            if (split.platformCommission > 0) {
+                await this.updateWallet(
+                    tx,
+                    superAdmin.id,
+                    split.platformCommission,
+                    'CREDIT',
+                    'COMMISSION',
+                    booking.id,
+                    `Hold Session Commission (${(split.platformCommissionRate * 100).toFixed(1)}%) for #${booking.booking_number}`
+                );
+            }
+            if (split.gstOnCommission > 0 && split.gstBorneBy === 'PARTNER') {
+                await this.updateWallet(
+                    tx,
+                    superAdmin.id,
+                    split.gstOnCommission,
+                    'CREDIT',
+                    'TAX_DEDUCTION',
+                    booking.id,
+                    `Hold Session GST (${(earningsConfig.gstRate * 100).toFixed(1)}%) for #${booking.booking_number}`
+                );
+            }
+            if (split.tdsAmount > 0) {
+                await this.updateWallet(
+                    tx,
+                    superAdmin.id,
+                    split.tdsAmount,
+                    'CREDIT',
+                    'TAX_DEDUCTION',
+                    booking.id,
+                    `Hold Session TDS (${(split.tdsRate * 100).toFixed(2)}%) for #${booking.booking_number}`
+                );
+            }
+            if (bpId && businessPartnerUser && split.businessPartnerShare > 0) {
+                await this.updateWallet(
+                    tx,
+                    businessPartnerUser.id,
+                    split.businessPartnerShare,
+                    'CREDIT',
+                    'BOOKING_PAYMENT',
+                    booking.id,
+                    `Business share (Hold Session) for #${booking.booking_number}`
+                );
+            }
+            if (servicePartnerUser && split.partnerNetEarning > 0) {
+                const spWallet = await this.getOrCreateWallet(tx, servicePartnerUser.id, 'SERVICE_PARTNER');
+                await tx.wallet.update({
+                    where: { user_id: servicePartnerUser.id },
+                    data: {
+                        balance: { increment: split.partnerNetEarning },
+                        withdrawable_balance: { increment: split.partnerNetEarning },
+                    } as any,
+                });
+                const hrsLabel = Number(milestone.worked_hours || 0) > 0 ? `${milestone.worked_hours}h` : `${milestone.worked_minutes || 0}m`;
+                await tx.transaction.create({
+                    data: {
+                        user_id: servicePartnerUser.id,
+                        type: 'BOOKING_PAYMENT',
+                        category: 'CREDIT',
+                        status: 'COMPLETED',
+                        amount: split.partnerNetEarning,
+                        description: `${serviceName} (#${booking.booking_number}) | Hold Session (${hrsLabel}: ₹${milestonePaid}) | Net ${(split.partnerShareRate * 100).toFixed(0)}%`,
+                        booking_id: booking.id,
+                        balance_before: spWallet.balance,
+                        balance_after: spWallet.balance + split.partnerNetEarning,
+                        metadata: {
+                            bookingId: booking.id,
+                            bookingNumber: booking.booking_number,
+                            serviceName,
+                            milestoneId,
+                            isMilestoneSettlement: true,
+                            workedMinutes: milestone.worked_minutes || 0,
+                            workedHours: milestone.worked_hours || 0,
+                            bookedHours: milestone.worked_hours || 0,
+                            totalHours: milestone.worked_hours || 0,
+                            customerPaid: split.customerPaid,
+                            baseServiceAmount: split.preTaxOrderValue,
+                            customerGstAmount: split.customerGstAmount,
+                            platformCommissionRate: split.platformCommissionRate,
+                            platformCommission: split.platformCommission,
+                            gstOnCommission: split.gstOnCommission,
+                            tdsRate: split.tdsRate,
+                            tdsAmount: split.tdsAmount,
+                            partnerShareRate: split.partnerShareRate,
+                            partnerNetEarning: split.partnerNetEarning,
+                        },
+                    } as any,
+                });
+            }
+        });
+
+        if (distributedNow && servicePartnerUser && split.partnerNetEarning > 0) {
+            try {
+                const { getIO } = await import('../socket/socket.server');
+                const io = getIO();
+                const payload = {
+                    amount: split.partnerNetEarning,
+                    bookingId: booking.id,
+                    bookingNumber: booking.booking_number,
+                    isMilestoneSettlement: true,
+                    milestoneId,
+                };
+                io.of('/partner').to(servicePartnerUser.id).emit('PAYMENT_RECEIVED', payload);
+                io.to(servicePartnerUser.id).emit('PAYMENT_RECEIVED', payload);
+            } catch (err) {
+                logger.warn('Socket notification failed for milestone PAYMENT_RECEIVED:', err);
+            }
+        }
+
+        return split;
+    }
+
     // New Method: Distribute Earnings
     async distributeEarnings(bookingId: string) {
         const booking = await prisma.booking.findUnique({
             where: { id: bookingId },
             include: {
-                items: { include: { service: true } },
+                items: { include: { service: true, package: true } },
                 partner: { include: { user: true, business_partner: true } },
                 customer: true,
-                business_partner: true, // Include top-level business partner relation if any
-            }
+                business_partner: true,
+                pause_milestones: {
+                    where: { partner_payout_distributed: true },
+                },
+            } as any
         }) as any;
 
         if (!booking) throw new NotFoundError('Booking not found');
         if (booking.status !== 'COMPLETED') throw new BadRequestError('Booking not completed');
 
-        // Check if already distributed
+        // Idempotency check (allow final delta settlement if prior COMMISSION tx was only from Hold milestones)
+        if (Number(booking.commission_amount || 0) > 0) return;
         const existingTx = await prisma.transaction.findFirst({
             where: { booking_id: bookingId, type: 'COMMISSION' }
         });
-        if (existingTx) return; // Idempotency check
+        if (
+            existingTx &&
+            !(existingTx.metadata as any)?.isMilestoneSettlement &&
+            !String(existingTx.description || '').startsWith('Hold Session Commission')
+        ) {
+            return;
+        }
 
-        // Calculate Splits
-        const totalAmount = booking.total_amount;
-        const materialCost = booking.material_cost || 0;
+        const totalAmount = Number(booking.total_amount || 0);
+        const materialCost = Number(booking.material_cost || 0);
+        const customerGstAmount = Number(booking.customer_gst_amount || 0);
 
         // ── DYNAMIC RATES FROM PLATFORM SETTINGS ──────────────────────────────
-        const { PlatformSettingsService } = await import('./platform-settings.service');
-        const settingsService = new PlatformSettingsService();
-        const earningsConfig = await settingsService.getEarningsConfig();
+        const { calculateEarningsSplit, buildNormalizedBookingFinancials } = await import('../utils/financials');
+        const { earningsConfig, commissionRateOverride, bpId, bpSplitRate } = await this.getBookingSplitContext(booking);
 
-        // For BP bookings, use their negotiated commission rate instead
-        let commissionRate = earningsConfig.commissionRate;
-        const businessPartnerId = booking.business_partner_id;
-        if (businessPartnerId) {
-            const bp = await prisma.businessPartner.findUnique({ where: { id: businessPartnerId } });
-            if (bp) commissionRate = bp.commission_rate;
-        }
+        const split = calculateEarningsSplit({
+            totalAmount,
+            materialCost,
+            customerGstAmount,
+            commissionRateOverride,
+            businessPartnerSplitRate: bpSplitRate,
+            config: earningsConfig,
+        });
+        const financials = buildNormalizedBookingFinancials(booking, earningsConfig);
 
-        // ── FORMULA ───────────────────────────────────────────────────────────
-        // commissionable = total - material_cost  (no commission on materials)
-        // platform_commission = commissionable × commission_rate
-        // gst_amount = platform_commission × gst_rate
-        // partner_pool = total - platform_commission - gst_amount
-        const commissionableAmount = totalAmount - materialCost;
-        const platformCommission = parseFloat((Math.max(0, commissionableAmount * commissionRate)).toFixed(2));
-        const gstAmount = earningsConfig.gstEnabled
-            ? parseFloat((platformCommission * earningsConfig.gstRate).toFixed(2))
+        const platformCommission = split.platformCommission;
+        const gstAmount = split.gstOnCommission;
+        const totalPlatformDeduction = split.totalPlatformDeduction;
+        const businessPartnerShare = split.businessPartnerShare;
+        const servicePartnerShare = split.partnerNetEarning;
+        const tdsAmount = split.tdsAmount;
+
+        // Reconcile against any immediate Hold-milestone payouts already credited
+        const settledMilestones = Array.isArray(booking.pause_milestones)
+            ? booking.pause_milestones.filter((m: any) => m?.partner_payout_distributed)
+            : [];
+        const alreadyPartnerShare = settledMilestones.reduce((s: number, m: any) => s + Number(m.partner_share_amount || 0), 0);
+        const alreadyCommission = settledMilestones.reduce((s: number, m: any) => s + Number(m.platform_commission_amount || 0), 0);
+        const alreadyGst = settledMilestones.reduce((s: number, m: any) => s + Number(m.gst_amount || 0), 0);
+        const alreadyTds = settledMilestones.reduce((s: number, m: any) => s + Number(m.tds_amount || 0), 0);
+        const alreadyMilestoneCustomerPaid = settledMilestones.reduce((s: number, m: any) => s + Number(m.paid_amount || 0), 0);
+
+        const round2Val = (n: number) => parseFloat(Math.max(0, n).toFixed(2));
+        const deltaPartnerShare = round2Val(servicePartnerShare - alreadyPartnerShare);
+        const deltaPlatformCommission = round2Val(platformCommission - alreadyCommission);
+        const deltaGstAmount = round2Val(gstAmount - alreadyGst);
+        const deltaTdsAmount = round2Val(tdsAmount - alreadyTds);
+        const bpTotalPreviously = settledMilestones.length > 0 && bpSplitRate
+            ? round2Val(alreadyMilestoneCustomerPaid * (1 - split.platformCommissionRate) * bpSplitRate)
             : 0;
-        const totalPlatformDeduction = platformCommission + gstAmount;
-        const partnerPool = parseFloat((totalAmount - totalPlatformDeduction).toFixed(2));
+        const deltaBpShare = round2Val(businessPartnerShare - bpTotalPreviously);
 
-        logger.info(`Booking ${booking.booking_number} earnings: total=₹${totalAmount} commission=₹${platformCommission} gst=₹${gstAmount} partnerPool=₹${partnerPool}`);
-
-        // ── BUSINESS vs SERVICE PARTNER SPLIT ─────────────────────────────────
-        let businessPartnerShare = 0;
-        let servicePartnerShare = partnerPool;
-
-        const partnerId = booking.partner?.id;
-        const bpId = businessPartnerId || booking.partner?.business_partner_id;
-
-        if (partnerId && bpId) {
-            const association = await prisma.partnerAssociation.findFirst({
-                where: { service_partner_id: partnerId, business_partner_id: bpId }
-            });
-            const bpSplitRate = association ? (association.commission_split / 100) : 0.20;
-            businessPartnerShare = parseFloat((partnerPool * bpSplitRate).toFixed(2));
-            servicePartnerShare = parseFloat((partnerPool - businessPartnerShare).toFixed(2));
-        }
+        logger.info(
+            `Booking ${booking.booking_number} earnings: total=₹${totalAmount} customerGst=₹${customerGstAmount} commission=₹${platformCommission} (delta=₹${deltaPlatformCommission}) servicePartnerNet=₹${servicePartnerShare} (previouslyPaidHold=₹${alreadyPartnerShare}, delta=₹${deltaPartnerShare})`
+        );
 
         // Get Stakeholders
         const superAdmin = await prisma.user.findFirst({ where: { role: 'SUPER_ADMIN' } });
@@ -758,56 +1060,130 @@ export class WalletService {
 
         const servicePartnerUser = booking.partner?.user;
         const businessPartnerUser = booking.business_partner?.user || booking.partner?.business_partner?.user;
+        const serviceName = booking.items?.[0]?.service?.name || 'Home Service';
+
+        const partnerTxMetadata = {
+            bookingId: booking.id,
+            bookingNumber: booking.booking_number,
+            serviceName,
+            bookedHours: financials.bookedHours,
+            extraHours: financials.extraHours,
+            totalHours: financials.totalHours,
+            estimatedDurationMinutes: financials.estimatedDuration,
+            actualDurationMinutes: financials.actualDurationMinutes,
+            actualHoursFormatted: financials.actualHoursFormatted,
+            customerPaid: split.customerPaid,
+            baseServiceAmount: financials.baseServiceAmount,
+            extraHoursAmount: financials.extraHoursAmount,
+            materialCost: split.materialCost,
+            overtimeCharge: financials.overtimeCharge,
+            customerGstAmount: split.customerGstAmount,
+            discountAmount: financials.discountAmount,
+            platformCommissionRate: split.platformCommissionRate,
+            platformCommission: split.platformCommission,
+            gstOnCommission: split.gstOnCommission,
+            gstBorneBy: split.gstBorneBy,
+            tdsRate: split.tdsRate,
+            tdsAmount: split.tdsAmount,
+            partnerShareRate: split.partnerShareRate,
+            partnerNetEarning: servicePartnerShare,
+            previouslyCreditedOnHold: round2Val(alreadyPartnerShare),
+            finalPayoutCreditedNow: deltaPartnerShare,
+            isFinalSettlement: true,
+        };
 
         await prisma.$transaction(async (tx) => {
             // A. Platform Commission → Admin wallet
-            await this.updateWallet(tx, superAdmin.id, platformCommission, 'CREDIT', 'COMMISSION', bookingId,
-                `Platform Commission (${(commissionRate * 100).toFixed(1)}%) for booking #${booking.booking_number}`);
+            if (deltaPlatformCommission > 0) {
+                await this.updateWallet(
+                    tx,
+                    superAdmin.id,
+                    deltaPlatformCommission,
+                    'CREDIT',
+                    'COMMISSION',
+                    bookingId,
+                    alreadyCommission > 0
+                        ? `Final Platform Commission balance (${(split.platformCommissionRate * 100).toFixed(1)}%) for booking #${booking.booking_number}`
+                        : `Platform Commission (${(split.platformCommissionRate * 100).toFixed(1)}%) for booking #${booking.booking_number}`
+                );
+            }
 
-            // B. GST → Admin wallet (separate entry for clean audit trail)
-            if (gstAmount > 0) {
-                await this.updateWallet(tx, superAdmin.id, gstAmount, 'CREDIT', 'TAX_DEDUCTION', bookingId,
-                    `GST (${(earningsConfig.gstRate * 100).toFixed(1)}%) on commission for booking #${booking.booking_number}`);
+            // B. Commission GST / TDS Tax entries → Admin wallet (when enabled > 0)
+            if (deltaGstAmount > 0 && split.gstBorneBy === 'PARTNER') {
+                await this.updateWallet(
+                    tx,
+                    superAdmin.id,
+                    deltaGstAmount,
+                    'CREDIT',
+                    'TAX_DEDUCTION',
+                    bookingId,
+                    `GST (${(earningsConfig.gstRate * 100).toFixed(1)}%) on commission for booking #${booking.booking_number}`
+                );
+            }
+            if (deltaTdsAmount > 0) {
+                await this.updateWallet(
+                    tx,
+                    superAdmin.id,
+                    deltaTdsAmount,
+                    'CREDIT',
+                    'TAX_DEDUCTION',
+                    bookingId,
+                    `Partner TDS (${(split.tdsRate * 100).toFixed(2)}%) for booking #${booking.booking_number}`
+                );
             }
 
             // C. Business Partner share (if applicable)
-            if (bpId && businessPartnerUser && businessPartnerShare > 0) {
-                await this.updateWallet(tx, businessPartnerUser.id, businessPartnerShare, 'CREDIT', 'BOOKING_PAYMENT', bookingId,
-                    `Business share for booking #${booking.booking_number}`);
+            if (bpId && businessPartnerUser && deltaBpShare > 0) {
+                await this.updateWallet(
+                    tx,
+                    businessPartnerUser.id,
+                    deltaBpShare,
+                    'CREDIT',
+                    'BOOKING_PAYMENT',
+                    bookingId,
+                    `Business share for booking #${booking.booking_number}`
+                );
             }
 
-            // D. Service Partner — credited to wallet balance & withdrawable_balance
-            if (servicePartnerUser) {
+            // D. Service Partner — credited remaining delta (or full 85% if no holds)
+            if (servicePartnerUser && deltaPartnerShare > 0) {
                 const spWallet = await this.getOrCreateWallet(tx, servicePartnerUser.id, 'SERVICE_PARTNER');
                 await tx.wallet.update({
                     where: { user_id: servicePartnerUser.id },
                     data: {
-                        balance: { increment: servicePartnerShare },
-                        withdrawable_balance: { increment: servicePartnerShare },
+                        balance: { increment: deltaPartnerShare },
+                        withdrawable_balance: { increment: deltaPartnerShare },
                     } as any
                 });
+                const taxPart = deltaTdsAmount > 0 ? ` + TDS ₹${deltaTdsAmount}` : '';
+                const gstPart = (deltaGstAmount > 0 && split.gstBorneBy === 'PARTNER') ? ` + GST ₹${deltaGstAmount}` : '';
+                const holdPart = alreadyPartnerShare > 0 ? ` (after ₹${alreadyPartnerShare} paid on hold)` : '';
                 await tx.transaction.create({
                     data: {
                         user_id: servicePartnerUser.id,
                         type: 'BOOKING_PAYMENT',
                         category: 'CREDIT',
                         status: 'COMPLETED',
-                        amount: servicePartnerShare,
-                        description: `Service payout for booking #${booking.booking_number} | Deducted: Commission ₹${platformCommission} + GST ₹${gstAmount}`,
+                        amount: deltaPartnerShare,
+                        description: `${serviceName} (#${booking.booking_number}) | Net ${(split.partnerShareRate * 100).toFixed(0)}% of ₹${split.preTaxOrderValue}${holdPart} | Fee: ₹${deltaPlatformCommission}${gstPart}${taxPart}`,
                         booking_id: bookingId,
                         balance_before: spWallet.balance,
-                        balance_after: spWallet.balance + servicePartnerShare
+                        balance_after: spWallet.balance + deltaPartnerShare,
+                        metadata: partnerTxMetadata,
                     } as any
                 });
             }
 
-            // E. Stamp booking with full financial breakdown
+            // E. Stamp booking with full financial breakdown (lifetime totals)
             await tx.booking.update({
                 where: { id: bookingId },
                 data: {
                     platform_fee: totalPlatformDeduction,
                     commission_amount: servicePartnerShare,
                     gst_amount: gstAmount,
+                    customer_gst_amount: customerGstAmount,
+                    tds_amount: tdsAmount,
+                    commission_rate_applied: split.platformCommissionRate,
                 } as any
             });
         });
@@ -818,12 +1194,14 @@ export class WalletService {
                 const { getIO } = await import('../socket/socket.server');
                 const io = getIO();
                 io.of('/partner').to(servicePartnerUser.id).emit('PAYMENT_RECEIVED', {
-                    amount: servicePartnerShare,
+                    amount: deltaPartnerShare,
+                    totalOrderShare: servicePartnerShare,
                     bookingId: booking.id,
                     bookingNumber: booking.booking_number,
                 });
                 io.to(servicePartnerUser.id).emit('PAYMENT_RECEIVED', {
-                    amount: servicePartnerShare,
+                    amount: deltaPartnerShare,
+                    totalOrderShare: servicePartnerShare,
                     bookingId: booking.id,
                     bookingNumber: booking.booking_number,
                 });

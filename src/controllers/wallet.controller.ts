@@ -111,6 +111,18 @@ export class WalletController {
         }
     };
 
+    getTransactionById = async (req: Request, res: Response, next: NextFunction) => {
+        try {
+            const transaction = await this.walletService.getTransactionById(
+                req.user!.userId,
+                req.params.id
+            );
+            res.json(successResponse(transaction, 'Transaction details retrieved successfully'));
+        } catch (error) {
+            next(error);
+        }
+    };
+
     getStats = async (req: Request, res: Response, next: NextFunction) => {
         try {
             const data = await this.walletService.getWalletBalance(req.user!.userId);

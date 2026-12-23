@@ -182,5 +182,6 @@ router.post(
  *         description: Transaction history
  */
 router.get('/transactions', walletController.getTransactions);
+router.get('/transactions/:id', walletController.getTransactionById);
 
 export default router;

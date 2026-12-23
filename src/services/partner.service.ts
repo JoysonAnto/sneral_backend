@@ -5,6 +5,12 @@ import { NotFoundError, BadRequestError } from '../utils/errors';
 import { PartnerMatchingService } from '../services/partner-matching.service';
 import { getIO } from '../socket/socket.server';
 import { hashPassword } from '../utils/encryption';
+import {
+    dedupeIds,
+    getActiveApprovedCategories,
+    getCategoryVerificationStatus,
+    getEffectiveApprovedCategories,
+} from '../utils/category-verification';
 
 export class PartnerService {
     /**
@@ -572,6 +578,12 @@ export class PartnerService {
             // Category & Services
             category: partner.category?.name,
             categoryId: partner.category_id,
+            skillCategories: partner.skill_categories || [],
+            approvedCategories: getEffectiveApprovedCategories(partner),
+            activeApprovedCategories: getActiveApprovedCategories(partner),
+            pendingCategories: dedupeIds(partner.pending_categories || []),
+            identityKycApproved: Boolean(partner.identity_kyc_approved) || partner.kyc_status === 'APPROVED',
+            categoryVerificationStatus: getCategoryVerificationStatus(partner),
             services: assignedServices,
 
             // Bank Details
@@ -1271,6 +1283,16 @@ export class PartnerService {
         };
 
         if (status === 'AVAILABLE') {
+            const currentPartner = await prisma.servicePartner.findUnique({ where: { id } });
+            if (!currentPartner) {
+                throw new NotFoundError('Service partner not found');
+            }
+            const activeApproved = getActiveApprovedCategories(currentPartner as any);
+            if (currentPartner.kyc_status !== 'APPROVED' || activeApproved.length === 0) {
+                throw new BadRequestError(
+                    'Your work category is pending Admin verification. Please upload your certificate or revert to an already-approved category to go online.'
+                );
+            }
             updateData.went_offline_at = null;
             updateData.shift_started_at = new Date();
             if (data.latitude && data.longitude) {
@@ -1336,7 +1358,7 @@ export class PartnerService {
         // Fetch recent transactions
         const transactions = await prisma.transaction.findMany({
             where: { user_id: partner.user_id },
-            take: 5,
+            take: 10,
             orderBy: { created_at: 'desc' }
         });
 
@@ -1359,10 +1381,13 @@ export class PartnerService {
             recentTransactions: transactions.map(t => ({
                 id: t.id,
                 type: t.type,
+                category: (t as any).category,
                 amount: t.amount,
                 description: t.description,
+                bookingId: (t as any).booking_id || null,
                 createdAt: t.created_at,
-                status: (t as any).status
+                status: (t as any).status,
+                metadata: (t as any).metadata || null,
             }))
         };
     }
@@ -1579,14 +1604,22 @@ export class PartnerService {
                 },
                 _sum: { amount: true }
             }),
-            // Today's completed bookings (cross-check fallback)
+            // Today's completed bookings (cross-check fallback, subtracting milestones already settled before today)
             prisma.booking.findMany({
                 where: {
                     partner_id: partner.id,
                     status: { in: ['COMPLETED', 'RATED'] },
                     completed_at: { gte: startOfTodayUTC }
                 },
-                select: { commission_amount: true, total_amount: true, platform_fee: true }
+                select: {
+                    commission_amount: true,
+                    total_amount: true,
+                    platform_fee: true,
+                    pause_milestones: {
+                        where: { partner_payout_distributed: true, paid_at: { lt: startOfTodayUTC } },
+                        select: { partner_share_amount: true },
+                    },
+                } as any,
             }),
             // All-time completed bookings (cross-check fallback)
             prisma.booking.findMany({
@@ -1634,15 +1667,26 @@ export class PartnerService {
             })
         ]);
 
-        // Cross-check today's booking payouts
-        const todayBookingsTotal = todayCompletedBookings.reduce((sum, b) => {
-            const earn = b.commission_amount || Math.max(0, b.total_amount - (b.platform_fee || 0));
-            return sum + (earn > 0 ? earn : b.total_amount * 0.8);
+        const { PlatformSettingsService } = await import('./platform-settings.service');
+        const earningsConfig = await new PlatformSettingsService().getEarningsConfig();
+
+        // Cross-check today's booking payouts (excluding hold milestones already settled on prior days)
+        const todayBookingsTotal = todayCompletedBookings.reduce((sum, b: any) => {
+            const rawEarn = b.commission_amount || Math.max(0, b.total_amount - (b.platform_fee || 0));
+            const baseEarn = rawEarn > 0 ? rawEarn : parseFloat((b.total_amount * earningsConfig.partnerShareRate).toFixed(2));
+            const priorMilestonePaid = Array.isArray(b.pause_milestones)
+                ? b.pause_milestones.reduce((s: number, m: any) => s + Number(m?.partner_share_amount || 0), 0)
+                : 0;
+            return sum + Math.max(0, baseEarn - priorMilestonePaid);
         }, 0);
+
+        const pausedOrdersCount = await prisma.booking.count({
+            where: { partner_id: partner.id, status: 'PAUSED' },
+        });
 
         const allTimeBookingsTotal = allTimeCompletedBookings.reduce((sum, b) => {
             const earn = b.commission_amount || Math.max(0, b.total_amount - (b.platform_fee || 0));
-            return sum + (earn > 0 ? earn : b.total_amount * 0.8);
+            return sum + (earn > 0 ? earn : parseFloat((b.total_amount * earningsConfig.partnerShareRate).toFixed(2)));
         }, 0);
 
         const txEarningsToday = earningsTodayResult._sum.amount || 0;
@@ -1677,6 +1721,8 @@ export class PartnerService {
             total_orders: totalOrders,
             totalOrders: totalOrders,
             totalJobs: totalOrders,
+            paused_orders_count: pausedOrdersCount,
+            pausedOrdersCount,
             rating: partner.avg_rating || 5.0,
             avgRating: partner.avg_rating || 5.0,
             destination_mode_active: partner.destination_mode_active,
@@ -2415,7 +2461,8 @@ export class PartnerService {
                 service_longitude: serviceLng,
                 total_amount: agreedPrice,
                 remaining_amount: agreedPrice,
-                payment_method: 'CASH',
+                payment_method: 'UPI',
+                payment_status: 'PENDING',
                 started_at: new Date(),
                 partner_assigned_at: new Date(),
                 partner_accepted_at: new Date(),

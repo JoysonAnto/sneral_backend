@@ -404,6 +404,12 @@ router.post(
     bookingController.verifyCompletionOTP
 );
 
+router.get(
+    '/:id/pause-preview',
+    authorize('SERVICE_PARTNER'),
+    bookingController.getPausePreview
+);
+
 /**
  * @swagger
  * /bookings/{id}/pause-request:
@@ -417,6 +423,12 @@ router.post(
     bookingController.generatePauseOTP
 );
 
+router.post(
+    '/:id/pause-cancel',
+    authorize('SERVICE_PARTNER'),
+    bookingController.cancelPauseRequest
+);
+
 /**
  * @swagger
  * /bookings/{id}/pause-confirm:
@@ -428,6 +440,18 @@ router.post(
     '/:id/pause-confirm',
     authorize('SERVICE_PARTNER'),
     bookingController.verifyPauseJob
+);
+
+router.post(
+    '/:id/hold-action',
+    authorize('SERVICE_PARTNER'),
+    validate([
+        body('action')
+            .notEmpty()
+            .isIn(['NEXT_JOB', 'WAIT_RESUME', 'OFFLINE'])
+            .withMessage('Action must be NEXT_JOB, WAIT_RESUME, or OFFLINE'),
+    ]),
+    bookingController.setPostHoldAction
 );
 
 /**

@@ -577,5 +577,38 @@ export class ServiceController {
             next(error);
         }
     };
+
+    getPublicEarningsPamphlet = async (req: Request, res: Response, next: NextFunction) => {
+        try {
+            const categoryId = typeof req.query.categoryId === 'string' ? req.query.categoryId : undefined;
+            const rawIds = typeof req.query.categoryIds === 'string'
+                ? req.query.categoryIds.split(',').map(s => s.trim()).filter(Boolean)
+                : undefined;
+            const pamphlet = await this.serviceService.getEarningsPamphlet({
+                categoryId,
+                categoryIds: rawIds,
+            });
+            res.json(successResponse(pamphlet, 'Service earnings pamphlet retrieved successfully'));
+        } catch (error) {
+            next(error);
+        }
+    };
+
+    getPartnerEarningsPamphlet = async (req: Request, res: Response, next: NextFunction) => {
+        try {
+            const categoryId = typeof req.query.categoryId === 'string' ? req.query.categoryId : undefined;
+            const rawIds = typeof req.query.categoryIds === 'string'
+                ? req.query.categoryIds.split(',').map(s => s.trim()).filter(Boolean)
+                : undefined;
+            const pamphlet = await this.serviceService.getEarningsPamphlet({
+                categoryId,
+                categoryIds: rawIds,
+                userId: req.user?.userId,
+            });
+            res.json(successResponse(pamphlet, 'Partner service earnings pamphlet retrieved successfully'));
+        } catch (error) {
+            next(error);
+        }
+    };
 }
 

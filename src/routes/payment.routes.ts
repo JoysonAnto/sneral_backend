@@ -23,7 +23,8 @@ router.post(
         body('bookingId').notEmpty().isUUID(),
         body('amount').notEmpty().isFloat({ min: 0.01 }),
         body('method').notEmpty().isIn(['RAZORPAY', 'STRIPE', 'WALLET', 'CASHFREE']),
-        body('type').notEmpty().isIn(['ADVANCE', 'FULL', 'FINAL']),
+        body('type').notEmpty().isIn(['ADVANCE', 'FULL', 'FINAL', 'MILESTONE']),
+        body('milestoneId').optional().isUUID(),
     ]),
     paymentController.createPayment
 );

@@ -276,7 +276,7 @@ export class CronService {
                                 currentRadius: 12.0,
                                 attempt,
                                 maxAttempts,
-                                message: 'Connecting with experts within 12 km (including technicians finishing nearby)...'
+                                message: 'Finding available service partners within 12 km, including those completing nearby jobs.'
                             });
 
                             // A. Notify available partners in 12 km
@@ -330,7 +330,7 @@ export class CronService {
                                 currentRadius: 8.0,
                                 attempt,
                                 maxAttempts,
-                                message: 'Broadening reach to 8 km...'
+                                message: 'Finding available service partners within 8 km...'
                             });
 
                             const wave3Partners = await matchingService.findAvailablePartners(booking.id, 8.0);
@@ -367,7 +367,7 @@ export class CronService {
                                 currentRadius: 5.0,
                                 attempt,
                                 maxAttempts,
-                                message: 'Expanding search to 5 km...'
+                                message: 'Expanding search to available service partners within 5 km...'
                             });
 
                             const wave2Partners = await matchingService.findAvailablePartners(booking.id, 5.0);

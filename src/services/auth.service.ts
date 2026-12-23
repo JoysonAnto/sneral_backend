@@ -4,6 +4,13 @@ import { hashPassword, comparePassword, generateOTP } from '../utils/encryption'
 import { generateAccessToken, generateRefreshToken, verifyRefreshToken } from '../utils/jwt.helper';
 import { BadRequestError, UnauthorizedError } from '../utils/errors';
 import { EmailService } from './email.service';
+import {
+    computeCategoryVerificationTransition,
+    dedupeIds,
+    getActiveApprovedCategories,
+    getCategoryVerificationStatus,
+    getEffectiveApprovedCategories,
+} from '../utils/category-verification';
 
 interface RegisterData {
     email?: string;
@@ -12,6 +19,8 @@ interface RegisterData {
     phoneNumber?: string;
     role?: 'CUSTOMER' | 'SERVICE_PARTNER' | 'BUSINESS_PARTNER';
     categoryId?: string;
+    skillCategories?: string[];
+    serviceIds?: string[];
     businessName?: string;
     businessType?: string;
     referralCode?: string;
@@ -133,16 +142,46 @@ export class AuthService {
             }
 
             if (role === 'SERVICE_PARTNER') {
-                await tx.servicePartner.create({
+                const rawSkills = Array.isArray(data.skillCategories) ? data.skillCategories.filter(Boolean) : [];
+                const primaryCategoryId = categoryId || rawSkills[0] || undefined;
+                const skillList = rawSkills.length > 0
+                    ? Array.from(new Set(primaryCategoryId ? [primaryCategoryId, ...rawSkills] : rawSkills))
+                    : (primaryCategoryId ? [primaryCategoryId] : []);
+
+                const createdSp = await tx.servicePartner.create({
                     data: {
                         user_id: user.id,
-                        category_id: categoryId,
+                        category_id: primaryCategoryId,
+                        skill_categories: skillList,
+                        pending_categories: skillList,
+                        approved_categories: [],
+                        identity_kyc_approved: false,
                         availability_status: 'OFFLINE',
                         kyc_status: 'PENDING',
                         referral_code: user.referral_code || userReferralCode,
                         referred_by_code: data.referralCode || null,
-                    }
+                    } as any
                 });
+
+                // Automatically link selected services (or active services in selected categories) so rate card is ready immediately
+                let initialServiceIds: string[] = Array.isArray(data.serviceIds) ? data.serviceIds.filter(Boolean) : [];
+                if (initialServiceIds.length === 0 && skillList.length > 0) {
+                    const catServices = await tx.service.findMany({
+                        where: { category_id: { in: skillList }, is_active: true, is_deleted: false },
+                        select: { id: true },
+                    });
+                    initialServiceIds = catServices.map(s => s.id);
+                }
+                if (initialServiceIds.length > 0) {
+                    await tx.partnerService.createMany({
+                        data: Array.from(new Set(initialServiceIds)).map(sid => ({
+                            partner_id: createdSp.id,
+                            service_id: sid,
+                            is_available: true,
+                        })),
+                        skipDuplicates: true,
+                    });
+                }
             } else if (role === 'BUSINESS_PARTNER') {
                 await tx.businessPartner.create({
                     data: {
@@ -697,19 +736,45 @@ export class AuthService {
 
         // Add profession/category name for dashboard
         if (user.role === 'SERVICE_PARTNER' && user.service_partner) {
-            userWithoutSensitive.profession = (user.service_partner as any).category?.name || 'Partner';
+            const spRaw = user.service_partner as any;
+            const approvedCats = getEffectiveApprovedCategories(spRaw);
+            const activeApprovedCats = getActiveApprovedCategories(spRaw);
+            const pendingCats = dedupeIds(spRaw.pending_categories || []);
+            const allCatIds = dedupeIds([
+                spRaw.category_id,
+                ...(spRaw.skill_categories || []),
+                ...approvedCats,
+                ...pendingCats,
+            ]);
+            const catRows = allCatIds.length > 0
+                ? await prisma.category.findMany({
+                    where: { id: { in: allCatIds } },
+                    select: { id: true, name: true, icon_url: true },
+                })
+                : [];
+            const catMap = new Map(catRows.map(c => [c.id, c]));
+
+            userWithoutSensitive.profession = spRaw.category?.name || 'Partner';
 
             // Normalize service_partner object
             userWithoutSensitive.service_partner = {
-                ...user.service_partner,
+                ...spRaw,
                 total_earnings: totalEarnings,
                 totalEarnings: totalEarnings,
-                // Ensure consistency with PartnerService.getPartnerById
-                kycStatus: user.service_partner.kyc_status,
-                availabilityStatus: user.service_partner.availability_status,
-                totalBookings: user.service_partner.total_bookings,
-                completedBookings: user.service_partner.completed_bookings,
-                avgRating: user.service_partner.avg_rating,
+                kycStatus: spRaw.kyc_status,
+                availabilityStatus: spRaw.availability_status,
+                totalBookings: spRaw.total_bookings,
+                completedBookings: spRaw.completed_bookings,
+                avgRating: spRaw.avg_rating,
+                approvedCategories: approvedCats,
+                approved_categories: approvedCats,
+                activeApprovedCategories: activeApprovedCats,
+                pendingCategories: pendingCats,
+                pending_categories: pendingCats,
+                identityKycApproved: Boolean(spRaw.identity_kyc_approved) || spRaw.kyc_status === 'APPROVED',
+                categoryVerificationStatus: getCategoryVerificationStatus(spRaw),
+                approvedCategoryDetails: approvedCats.map(id => catMap.get(id)).filter(Boolean),
+                pendingCategoryDetails: pendingCats.map(id => catMap.get(id)).filter(Boolean),
             };
         } else if (user.role === 'BUSINESS_PARTNER' && user.business_partner) {
             userWithoutSensitive.profession = (user.business_partner as any).category?.name || 'Business';
@@ -802,7 +867,9 @@ export class AuthService {
             where: { user_id: userId }
         });
 
+        let categoryTransition: any = null;
         if (sp) {
+            const spAny = sp as any;
             const spUpdateData: any = {};
 
             // Multi-skill categories
@@ -815,15 +882,40 @@ export class AuthService {
                 }
             }
 
-            if (Array.isArray(skillCategories) && skillCategories.length > 0) {
-                spUpdateData.skill_categories = skillCategories;
-                if (!sp.category_id && skillCategories[0]) {
-                    spUpdateData.category_id = skillCategories[0];
-                }
-            }
+            const explicitPrimaryCategory = data.category_id || data.categoryId;
+            const categoriesProvided =
+                (Array.isArray(skillCategories) && skillCategories.length > 0) || Boolean(explicitPrimaryCategory);
 
-            if (data.category_id || data.categoryId) {
-                spUpdateData.category_id = data.category_id || data.categoryId;
+            if (categoriesProvided) {
+                const requestedCategories = dedupeIds([
+                    ...(Array.isArray(skillCategories) ? skillCategories : []),
+                    explicitPrimaryCategory,
+                ]);
+                // Only fall back to existing primary if nothing was provided in the array
+                const effectiveSelection = requestedCategories.length > 0
+                    ? requestedCategories
+                    : dedupeIds([spAny.category_id, ...(spAny.skill_categories || [])]);
+
+                categoryTransition = computeCategoryVerificationTransition(effectiveSelection, spAny);
+
+                spUpdateData.skill_categories = categoryTransition.normalizedSelected;
+                spUpdateData.approved_categories = categoryTransition.approvedCategories;
+                spUpdateData.pending_categories = categoryTransition.pendingCategories;
+                spUpdateData.identity_kyc_approved = categoryTransition.identityKycApproved;
+                spUpdateData.category_id = categoryTransition.primaryCategoryId;
+                spUpdateData.kyc_status = categoryTransition.nextKycStatus;
+                spUpdateData.availability_status = categoryTransition.nextAvailabilityStatus;
+                spUpdateData.availability_before_category_lock = categoryTransition.nextAvailabilityBeforeLock;
+
+                if (categoryTransition.clearRejectionReason) {
+                    spUpdateData.kyc_rejection_reason = null;
+                }
+                if (categoryTransition.nextAvailabilityStatus === 'OFFLINE' && spAny.availability_status !== 'OFFLINE') {
+                    spUpdateData.went_offline_at = new Date();
+                } else if (categoryTransition.nextAvailabilityStatus === 'AVAILABLE' && spAny.availability_status !== 'AVAILABLE') {
+                    spUpdateData.went_offline_at = null;
+                    spUpdateData.shift_started_at = new Date();
+                }
             }
 
             // Destination mode / Go to Home
@@ -867,40 +959,86 @@ export class AuthService {
                 });
             }
 
-            // Automatically sync partner services for all selected skill categories
-            if (Array.isArray(skillCategories) && skillCategories.length > 0) {
+            // Strictly synchronize PartnerService availability ONLY for active approved categories
+            if (categoryTransition) {
                 try {
-                    const servicesInCategories = await prisma.service.findMany({
-                        where: {
-                            category_id: { in: skillCategories },
-                            is_active: true
-                        },
-                        select: { id: true }
-                    });
-
-                    for (const s of servicesInCategories) {
-                        await prisma.partnerService.upsert({
+                    const activeCatIds = categoryTransition.activeApprovedCategories;
+                    // 1. Disable all services not belonging to an active approved category
+                    if (activeCatIds.length === 0) {
+                        await prisma.partnerService.updateMany({
+                            where: { partner_id: sp.id },
+                            data: { is_available: false },
+                        });
+                    } else {
+                        await prisma.partnerService.updateMany({
                             where: {
-                                service_id_partner_id: {
-                                    service_id: s.id,
-                                    partner_id: sp.id
-                                }
-                            },
-                            update: { is_available: true },
-                            create: {
-                                service_id: s.id,
                                 partner_id: sp.id,
-                                is_available: true
-                            }
-                        }).catch(() => {});
+                                service: { category_id: { notIn: activeCatIds } },
+                            },
+                            data: { is_available: false },
+                        });
+
+                        // 2. Enable active services inside currently selected AND approved categories
+                        const approvedServices = await prisma.service.findMany({
+                            where: {
+                                category_id: { in: activeCatIds },
+                                is_active: true,
+                            },
+                            select: { id: true },
+                        });
+
+                        for (const s of approvedServices) {
+                            await prisma.partnerService.upsert({
+                                where: {
+                                    service_id_partner_id: {
+                                        service_id: s.id,
+                                        partner_id: sp.id,
+                                    },
+                                },
+                                update: { is_available: true },
+                                create: {
+                                    service_id: s.id,
+                                    partner_id: sp.id,
+                                    is_available: true,
+                                },
+                            }).catch(() => {});
+                        }
+                    }
+
+                    // Notify partner/admin appropriately
+                    if (categoryTransition.pendingCategories.length > 0 && categoryTransition.identityKycApproved) {
+                        const { getIO } = await import('../socket/socket.server');
+                        try {
+                            const io = getIO();
+                            io.of('/admin').emit('partner:category_verification_requested', {
+                                partnerId: sp.id,
+                                userId,
+                                pendingCategories: categoryTransition.pendingCategories,
+                                approvedCategories: categoryTransition.activeApprovedCategories,
+                                categoryVerificationStatus: categoryTransition.categoryVerificationStatus,
+                            });
+                        } catch {
+                            // Socket not initialized in unit tests
+                        }
                     }
                 } catch (syncErr) {
-                    console.error('Failed to auto-sync services for categories:', syncErr);
+                    console.error('Failed to strictly sync partner services for categories:', syncErr);
                 }
             }
         }
 
-        return this.getProfile(userId);
+        const profile = await this.getProfile(userId);
+        if (categoryTransition) {
+            (profile as any).categoryVerificationTransition = {
+                status: categoryTransition.categoryVerificationStatus,
+                pendingCategories: categoryTransition.pendingCategories,
+                activeApprovedCategories: categoryTransition.activeApprovedCategories,
+                requiresReverification: categoryTransition.requiresReverification,
+                restoredFromAccidentalChange: categoryTransition.restoredFromAccidentalChange,
+                availabilityStatus: categoryTransition.nextAvailabilityStatus,
+            };
+        }
+        return profile;
     }
 
     async changePassword(userId: string, oldPassword: string, newPassword: string) {

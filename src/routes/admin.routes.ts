@@ -32,6 +32,7 @@ router.delete('/partners/documents/:id', checkPermission('KYC_MANAGE'), partnerC
 router.post('/partners/assign-category', checkPermission('USER_MANAGE'), adminController.assignPartnerCategory);
 router.post('/partners/:id/approve', checkPermission('KYC_MANAGE'), adminController.approvePartner);
 router.post('/partners/:id/reject', checkPermission('KYC_MANAGE'), adminController.rejectPartner);
+router.post('/partners/:id/categories/verify', checkPermission('KYC_MANAGE'), adminController.verifyPartnerCategory);
 router.post('/partners/:id/request-action', checkPermission('KYC_MANAGE'), adminController.requestAction);
 
 // Catalogue Management - Services & Categories

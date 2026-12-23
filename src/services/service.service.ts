@@ -1574,5 +1574,204 @@ export class ServiceService {
         await prisma.servicePackage.delete({ where: { id: packageId } });
         return { success: true, message: 'Package deleted successfully' };
     }
+
+    /**
+     * Build the Partner Earnings Pamphlet grouped by Category -> Services -> Packages
+     * showing Customer Rate, Platform Commission (15%), Optional TDS, and Partner Net Payout (85%).
+     */
+    async getEarningsPamphlet(options?: {
+        categoryId?: string;
+        categoryIds?: string[];
+        userId?: string;
+    }) {
+        const { PlatformSettingsService } = await import('./platform-settings.service');
+        const { calculateEarningsSplit, round2 } = await import('../utils/financials');
+
+        const config = await new PlatformSettingsService().getEarningsConfig();
+
+        let partnerSkillCategories: string[] = [];
+        let partnerPrimaryCategoryId: string | null = null;
+        if (options?.userId) {
+            const partner = await prisma.servicePartner.findUnique({
+                where: { user_id: options.userId },
+                select: { category_id: true, skill_categories: true },
+            });
+            if (partner) {
+                partnerPrimaryCategoryId = partner.category_id;
+                partnerSkillCategories = Array.from(
+                    new Set([
+                        ...(partner.category_id ? [partner.category_id] : []),
+                        ...(partner.skill_categories || []),
+                    ])
+                );
+            }
+        }
+
+        const filterIds = Array.from(
+            new Set([
+                ...(options?.categoryId ? [options.categoryId] : []),
+                ...(options?.categoryIds || []),
+            ].filter(Boolean))
+        );
+
+        const allCategories = await prisma.category.findMany({
+            where: { is_active: true, is_deleted: false },
+            orderBy: [{ display_order: 'asc' }, { id: 'asc' }],
+            select: {
+                id: true,
+                name: true,
+                description: true,
+                icon_url: true,
+            },
+        });
+
+        const serviceWhere: any = {
+            is_active: true,
+            is_deleted: false,
+        };
+        if (filterIds.length > 0) {
+            serviceWhere.category_id = { in: filterIds };
+        } else if (partnerSkillCategories.length > 0 && options?.userId && options.categoryId === undefined) {
+            // If authenticated partner didn't specify categoryId, still return all or prioritize registered skills
+        }
+
+        const services = await prisma.service.findMany({
+            where: serviceWhere,
+            include: {
+                category: {
+                    select: { id: true, name: true, description: true, icon_url: true },
+                },
+                packages: {
+                    where: { is_active: true },
+                    orderBy: { hours: 'asc' },
+                },
+            },
+            orderBy: [{ display_order: 'asc' }, { id: 'asc' }],
+        });
+
+        const formatTier = (
+            grossPrice: number,
+            hours: number,
+            title: string,
+            id: string,
+            pricingModel: string,
+            orderCount: number
+        ) => {
+            const split = calculateEarningsSplit({ totalAmount: grossPrice, config });
+            const effectiveHours = hours > 0 ? hours : 1;
+            const netHourlyRate = pricingModel === 'ORDER_BASED'
+                ? round2(split.partnerNetEarning / Math.max(1, orderCount))
+                : round2(split.partnerNetEarning / effectiveHours);
+
+            return {
+                id,
+                title,
+                hours: effectiveHours,
+                orderCount,
+                durationMinutes: pricingModel === 'ORDER_BASED' ? 0 : Math.round(effectiveHours * 60),
+                customerPrice: split.customerPaid,
+                platformCommissionRate: split.platformCommissionRate,
+                platformCommission: split.platformCommission,
+                gstOnCommission: config.gstBorneBy === 'PARTNER' ? split.gstOnCommission : 0,
+                tdsRate: split.tdsRate,
+                tdsAmount: split.tdsAmount,
+                partnerShareRate: split.partnerShareRate,
+                partnerNetEarning: split.partnerNetEarning,
+                netHourlyRate,
+            };
+        };
+
+        const groupedByCat = new Map<string, any>();
+        for (const cat of allCategories) {
+            if (filterIds.length > 0 && !filterIds.includes(cat.id)) continue;
+            groupedByCat.set(cat.id, {
+                id: cat.id,
+                name: cat.name,
+                description: cat.description,
+                iconUrl: cat.icon_url,
+                isRegisteredCategory: partnerSkillCategories.includes(cat.id),
+                services: [],
+            });
+        }
+
+        for (const svc of services) {
+            const bucket = groupedByCat.get(svc.category_id);
+            if (!bucket) continue;
+
+            const pricingModel = svc.pricing_model || 'TIME_BASED';
+            const unitLabel = svc.unit_label || (pricingModel === 'ORDER_BASED' ? 'order' : 'hour');
+            const formattedPackages = formatServicePackages(svc.packages || [], svc.base_price, pricingModel, unitLabel);
+
+            const tiers = formattedPackages.length > 0
+                ? formattedPackages.map(pkg =>
+                    formatTier(pkg.price, pkg.hours, pkg.title, pkg.id, pricingModel, pkg.orderCount ?? 1)
+                )
+                : [
+                    formatTier(
+                        svc.base_price,
+                        round2((svc.duration || 60) / 60),
+                        pricingModel === 'ORDER_BASED' ? `1 ${unitLabel}` : `${round2((svc.duration || 60) / 60)} Hr Standard`,
+                        `${svc.id}-base`,
+                        pricingModel,
+                        1
+                    ),
+                ];
+
+            const shiftTier = tiers.find(t => t.hours === 8) || tiers[tiers.length - 1];
+            const twoShiftTotalCustomer = round2(shiftTier.customerPrice * 2);
+            const twoShiftSplit = calculateEarningsSplit({ totalAmount: twoShiftTotalCustomer, config });
+
+            bucket.services.push({
+                id: svc.id,
+                name: svc.name,
+                description: svc.description,
+                imageUrl: svc.image_url,
+                pricingModel,
+                unitLabel,
+                basePrice: svc.base_price,
+                durationMinutes: svc.duration,
+                baseTier: tiers[0],
+                tiers,
+                multiShiftExample: pricingModel === 'ORDER_BASED'
+                    ? null
+                    : {
+                        shiftHours: shiftTier.hours,
+                        shiftsCount: 2,
+                        totalHours: round2(shiftTier.hours * 2),
+                        totalMinutes: Math.round(shiftTier.hours * 2 * 60),
+                        customerPaid: twoShiftTotalCustomer,
+                        platformCommission: twoShiftSplit.platformCommission,
+                        tdsAmount: twoShiftSplit.tdsAmount,
+                        partnerNetEarning: twoShiftSplit.partnerNetEarning,
+                    },
+            });
+        }
+
+        const pamphletCategories = Array.from(groupedByCat.values()).filter(c => c.services.length > 0 || filterIds.includes(c.id));
+
+        return {
+            commissionConfig: {
+                platformCommissionRate: config.commissionRate,
+                platformCommissionPercent: round2(config.commissionRate * 100),
+                partnerShareRate: config.partnerShareRate,
+                partnerSharePercent: round2(config.partnerShareRate * 100),
+                gstEnabled: config.gstEnabled,
+                gstRate: config.gstRate,
+                gstBorneBy: config.gstBorneBy,
+                tdsEnabled: config.tdsEnabled,
+                tdsRate: config.tdsRate,
+            },
+            partnerPrimaryCategoryId,
+            partnerSkillCategories,
+            availableCategories: allCategories.map(c => ({
+                id: c.id,
+                name: c.name,
+                iconUrl: c.icon_url,
+                description: c.description,
+                isRegisteredCategory: partnerSkillCategories.includes(c.id),
+            })),
+            categories: pamphletCategories,
+        };
+    }
 }
 

@@ -6,10 +6,16 @@ import logger from '../utils/logger';
  */
 export const SETTINGS_KEYS = {
     COMMISSION_RATE: 'commission_rate',       // e.g. "0.15" = 15%
-    GST_RATE: 'gst_rate',                     // e.g. "0.18" = 18%
+    GST_RATE: 'gst_rate',                     // e.g. "0" = 0% (GST on platform commission)
     GST_ENABLED: 'gst_enabled',              // "true" | "false"
+    GST_BORNE_BY: 'gst_borne_by',            // "PLATFORM" | "PARTNER"
+    CUSTOMER_GST_ENABLED: 'customer_gst_enabled', // "true" | "false"
+    CUSTOMER_GST_RATE: 'customer_gst_rate',       // e.g. "0" = 0% (Customer order GST)
+    TDS_ENABLED: 'tds_enabled',                   // "true" | "false"
+    TDS_RATE: 'tds_rate',                         // e.g. "0" = 0% (Partner payout TDS)
+    TDS_THRESHOLD: 'tds_threshold',               // e.g. "0" = minimum partner payout before TDS applies
     COMMISSION_LABEL: 'commission_label',     // Display label, e.g. "Platform Commission"
-    GST_LABEL: 'gst_label',                  // Display label, e.g. "GST (18%)"
+    GST_LABEL: 'gst_label',                  // Display label, e.g. "GST (0% - Not Configured)"
     PLATFORM_FEE_CASHFREE: 'platform_fee_cashfree',
     PLATFORM_FEE_RAZORPAY: 'platform_fee_razorpay',
     PLATFORM_FEE_STRIPE: 'platform_fee_stripe',
@@ -21,10 +27,16 @@ export const SETTINGS_KEYS = {
 
 const DEFAULTS: Record<string, string> = {
     [SETTINGS_KEYS.COMMISSION_RATE]: '0.15',
-    [SETTINGS_KEYS.GST_RATE]: '0.18',
-    [SETTINGS_KEYS.GST_ENABLED]: 'true',
+    [SETTINGS_KEYS.GST_RATE]: '0',
+    [SETTINGS_KEYS.GST_ENABLED]: 'false',
+    [SETTINGS_KEYS.GST_BORNE_BY]: 'PLATFORM',
+    [SETTINGS_KEYS.CUSTOMER_GST_ENABLED]: 'false',
+    [SETTINGS_KEYS.CUSTOMER_GST_RATE]: '0',
+    [SETTINGS_KEYS.TDS_ENABLED]: 'false',
+    [SETTINGS_KEYS.TDS_RATE]: '0',
+    [SETTINGS_KEYS.TDS_THRESHOLD]: '0',
     [SETTINGS_KEYS.COMMISSION_LABEL]: 'Platform Commission (15%)',
-    [SETTINGS_KEYS.GST_LABEL]: 'GST (18%)',
+    [SETTINGS_KEYS.GST_LABEL]: 'GST (0% - Not Configured)',
     [SETTINGS_KEYS.PLATFORM_FEE_CASHFREE]: '15',
     [SETTINGS_KEYS.PLATFORM_FEE_RAZORPAY]: '15',
     [SETTINGS_KEYS.PLATFORM_FEE_STRIPE]: '15',
@@ -65,19 +77,50 @@ export class PlatformSettingsService {
     }
 
     /**
-     * Get the commission and GST config used in earnings distribution
+     * Get the complete commission, tax/GST, TDS and booking advance configuration
      */
     async getEarningsConfig(): Promise<{
         commissionRate: number;
+        partnerShareRate: number;
         gstRate: number;
         gstEnabled: boolean;
+        gstBorneBy: 'PLATFORM' | 'PARTNER';
+        customerGstEnabled: boolean;
+        customerGstRate: number;
+        tdsEnabled: boolean;
+        tdsRate: number;
+        tdsThreshold: number;
+        bookingAdvancePercent: number;
     }> {
-        const [commissionRate, gstRate, gstEnabled] = await Promise.all([
-            this.getNumeric(SETTINGS_KEYS.COMMISSION_RATE),
-            this.getNumeric(SETTINGS_KEYS.GST_RATE),
-            this.getBool(SETTINGS_KEYS.GST_ENABLED),
-        ]);
-        return { commissionRate, gstRate, gstEnabled };
+        const all = await this.getAllSettings();
+        const parseNum = (key: string, fallback = 0) => {
+            const parsed = parseFloat(all[key] ?? '');
+            return Number.isFinite(parsed) ? parsed : fallback;
+        };
+        const commissionRate = Math.min(1, Math.max(0, parseNum(SETTINGS_KEYS.COMMISSION_RATE, 0.15)));
+        const gstEnabled = all[SETTINGS_KEYS.GST_ENABLED] === 'true';
+        const gstRate = gstEnabled ? Math.min(1, Math.max(0, parseNum(SETTINGS_KEYS.GST_RATE, 0))) : 0;
+        const gstBorneBy = all[SETTINGS_KEYS.GST_BORNE_BY] === 'PARTNER' ? 'PARTNER' : 'PLATFORM';
+        const customerGstEnabled = all[SETTINGS_KEYS.CUSTOMER_GST_ENABLED] === 'true';
+        const customerGstRate = customerGstEnabled ? Math.min(1, Math.max(0, parseNum(SETTINGS_KEYS.CUSTOMER_GST_RATE, 0))) : 0;
+        const tdsEnabled = all[SETTINGS_KEYS.TDS_ENABLED] === 'true';
+        const tdsRate = tdsEnabled ? Math.min(1, Math.max(0, parseNum(SETTINGS_KEYS.TDS_RATE, 0))) : 0;
+        const tdsThreshold = Math.max(0, parseNum(SETTINGS_KEYS.TDS_THRESHOLD, 0));
+        const bookingAdvancePercent = Math.min(100, Math.max(0, parseNum(SETTINGS_KEYS.BOOKING_ADVANCE_PERCENT, 30)));
+
+        return {
+            commissionRate,
+            partnerShareRate: parseFloat((1 - commissionRate).toFixed(4)),
+            gstRate,
+            gstEnabled,
+            gstBorneBy,
+            customerGstEnabled,
+            customerGstRate,
+            tdsEnabled,
+            tdsRate,
+            tdsThreshold,
+            bookingAdvancePercent,
+        };
     }
 
     /**
@@ -109,8 +152,11 @@ export class PlatformSettingsService {
      * Seed defaults into DB if not already present (called on server boot)
      */
     async seedDefaults() {
-        const existingKeys = await prisma.platformSettings.findMany({ select: { key: true } });
-        const existing = new Set(existingKeys.map(r => r.key));
+        const existingRows = await prisma.platformSettings.findMany({
+            select: { key: true, updated_by: true, value: true },
+        });
+        const existing = new Set(existingRows.map(r => r.key));
+        const rowMap = new Map(existingRows.map(r => [r.key, r]));
 
         const toCreate = Object.entries(DEFAULTS)
             .filter(([key]) => !existing.has(key))
@@ -125,6 +171,28 @@ export class PlatformSettingsService {
         if (toCreate.length > 0) {
             await prisma.platformSettings.createMany({ data: toCreate });
             logger.info(`Seeded ${toCreate.length} default platform settings`);
+        }
+
+        // One-time safe migration: turn off system-seeded GST defaults unless explicitly saved by a human Admin
+        if (!existing.has('tax_defaults_v2_migrated')) {
+            const gstEnabledRow = rowMap.get(SETTINGS_KEYS.GST_ENABLED);
+            const gstRateRow = rowMap.get(SETTINGS_KEYS.GST_RATE);
+            const gstLabelRow = rowMap.get(SETTINGS_KEYS.GST_LABEL);
+
+            const isSystemOwned = (row?: { updated_by: string | null }) =>
+                !row || !row.updated_by || row.updated_by === 'system';
+
+            if (isSystemOwned(gstEnabledRow) && gstEnabledRow?.value === 'true') {
+                await this.upsertSetting(SETTINGS_KEYS.GST_ENABLED, 'false', 'system', 'GST disabled by default until legal configuration');
+            }
+            if (isSystemOwned(gstRateRow) && (gstRateRow?.value === '0.18' || gstRateRow?.value === '0.180')) {
+                await this.upsertSetting(SETTINGS_KEYS.GST_RATE, '0', 'system', 'GST rate reset to 0% until configured');
+            }
+            if (isSystemOwned(gstLabelRow) && gstLabelRow?.value?.includes('18%')) {
+                await this.upsertSetting(SETTINGS_KEYS.GST_LABEL, 'GST (0% - Not Configured)', 'system', 'Default GST label');
+            }
+
+            await this.upsertSetting('tax_defaults_v2_migrated', 'true', 'system', 'Migrated default tax configuration to OFF (0%)');
         }
     }
 }

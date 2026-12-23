@@ -115,8 +115,8 @@ function resetState() {
         platform_fee_cashfree: '0',
         booking_advance_percent: '30',
         platform_commission_rate: '0.2',
-        gst_enabled: 'true',
-        gst_rate: '0.18',
+        gst_enabled: 'false',
+        gst_rate: '0',
         wallet_promo_max_usage_percent: '20',
         wallet_customer_kyc_required: 'true',
     };
@@ -306,8 +306,15 @@ const mockPrisma: any = {
                     if (clause.payment_status?.not && b.payment_status === clause.payment_status.not) return false;
                 }
                 if (clause.items?.some?.service?.category_id) {
-                    const catId = clause.items.some.service.category_id;
-                    if (!b.items?.some((it: any) => it.service?.category_id === catId)) return false;
+                    const catFilter = clause.items.some.service.category_id;
+                    const matchesCat = (it: any) => {
+                        const cId = it.service?.category_id;
+                        if (catFilter && typeof catFilter === 'object' && Array.isArray(catFilter.in)) {
+                            return catFilter.in.includes(cId);
+                        }
+                        return cId === catFilter;
+                    };
+                    if (!b.items?.some(matchesCat)) return false;
                 }
                 return true;
             };
@@ -351,6 +358,15 @@ const mockPrisma: any = {
         }),
         count: jest.fn(async () => Object.keys(state.bookings).length),
         aggregate: jest.fn(async () => ({ _sum: { total_amount: 0 } })),
+        updateMany: jest.fn(async ({ where, data }: any) => {
+            let count = 0;
+            const b = state.bookings[where?.id];
+            if (b && (!where?.status || b.status === where.status)) {
+                Object.assign(b, data);
+                count = 1;
+            }
+            return { count };
+        }),
     },
     area: {
         findFirst: jest.fn(async ({ where }: any) => {
@@ -635,7 +651,7 @@ describe('Booking Flow & Wallet Flow Verification Suite', () => {
                     serviceAddress: '123 MG Road, Bengaluru',
                     serviceLatitude: 12.9716,
                     serviceLongitude: 77.5946,
-                    paymentMethod: 'CASH',
+                    paymentMethod: 'UPI',
                     useWalletPromo: true,
                 });
             expect(bookRes.status).toBe(201);
@@ -741,9 +757,9 @@ describe('Booking Flow & Wallet Flow Verification Suite', () => {
             state.bookings[bookingId].status = 'COMPLETED';
             state.bookings[bookingId].partner_id = 'partner-1';
             await walletService.distributeEarnings(bookingId);
-            // Total 1000: default 15% commission = 150, 18% GST on commission = 27 -> Admin +177, Partner +823
-            expect(state.wallets['admin-1'].balance).toBe(177);
-            expect(state.wallets['partner-user-1'].balance).toBe(1823);
+            // Total 1000: default 15% commission = 150, tax/GST disabled (0%) -> Admin +150, Partner +850
+            expect(state.wallets['admin-1'].balance).toBe(150);
+            expect(state.wallets['partner-user-1'].balance).toBe(1850);
         });
     });
 

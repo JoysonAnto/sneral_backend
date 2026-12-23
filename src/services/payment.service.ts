@@ -20,10 +20,84 @@ interface CreatePaymentData {
     bookingId: string;
     amount: number;
     method: 'RAZORPAY' | 'STRIPE' | 'WALLET' | 'CASHFREE';
-    type: 'ADVANCE' | 'FULL' | 'FINAL';
+    type: 'ADVANCE' | 'FULL' | 'FINAL' | 'MILESTONE';
+    milestoneId?: string;
 }
 
 export class PaymentService {
+    private async finalizeMilestonePaymentIfApplicable(
+        payment: {
+            id: string;
+            booking_id: string;
+            pause_milestone_id?: string | null;
+            gateway_response?: any;
+        },
+        baseAmount: number
+    ) {
+        const milestoneId =
+            payment.pause_milestone_id ||
+            payment.gateway_response?.milestone_id ||
+            payment.gateway_response?.pause_milestone_id ||
+            null;
+        if (!milestoneId) return null;
+
+        const milestoneModel = (prisma as any).bookingPauseMilestone;
+        if (!milestoneModel?.findUnique) return null;
+
+        const milestone = await milestoneModel.findUnique({ where: { id: milestoneId } });
+        if (!milestone || milestone.booking_id !== payment.booking_id) return null;
+
+        const updatedMilestone = await milestoneModel.update({
+            where: { id: milestoneId },
+            data: {
+                payment_status: 'COMPLETED',
+                paid_amount: parseFloat(Number(baseAmount || milestone.session_amount || 0).toFixed(2)),
+                payment_id: payment.id,
+                paid_at: milestone.paid_at || new Date(),
+            },
+        });
+
+        try {
+            const { WalletService } = await import('./wallet.service');
+            await new WalletService().distributeMilestoneEarnings(milestoneId);
+        } catch (earnErr) {
+            console.error(`Failed distributing milestone earnings for ${milestoneId}:`, earnErr);
+        }
+
+        const freshMilestone = await milestoneModel.findUnique({ where: { id: milestoneId } }).catch(() => updatedMilestone);
+        const freshBooking = await prisma.booking.findUnique({
+            where: { id: payment.booking_id },
+            include: { partner: true },
+        }).catch(() => null);
+
+        if (freshBooking) {
+            try {
+                const { getIO } = await import('../socket/socket.server');
+                const io = getIO();
+                const eventPayload = {
+                    bookingId: freshBooking.id,
+                    milestoneId,
+                    sessionAmount: freshMilestone.session_amount,
+                    paidAmount: freshMilestone.paid_amount,
+                    partnerShareAmount: freshMilestone.partner_share_amount || 0,
+                    workedHours: freshMilestone.worked_hours,
+                    workedMinutes: freshMilestone.worked_minutes,
+                    paymentStatus: 'COMPLETED',
+                    pauseOtp: (freshBooking as any).pause_otp || freshMilestone.pause_otp || null,
+                    remainingAmount: freshBooking.remaining_amount,
+                };
+                io.of('/customer').to(freshBooking.customer_id).emit('booking:pause_payment_completed', eventPayload);
+                io.of('/customer').to(`booking:${freshBooking.id}`).emit('booking:pause_payment_completed', eventPayload);
+                if (freshBooking.partner?.user_id) {
+                    io.of('/partner').to(freshBooking.partner.user_id).emit('booking:pause_payment_completed', eventPayload);
+                }
+            } catch (sockErr) {
+                console.warn(`Failed emitting pause_payment_completed for ${payment.booking_id}:`, sockErr);
+            }
+        }
+
+        return freshMilestone;
+    }
     private async recalculateAndUpdateBookingPayment(
         tx: any,
         bookingId: string,
@@ -116,10 +190,48 @@ export class PaymentService {
             throw new BadRequestError('Advance payment has already been collected for this booking');
         }
 
-        // Calculate base amount based on type
-        const baseAmount = normalizedType === 'ADVANCE'
-            ? Number(booking.advance_amount || 0)
-            : Number(booking.remaining_amount || 0);
+        // Calculate actual paid base amount so ADVANCE/FULL/EXTENDED payments stay consistent under any advance % (30%–100%)
+        const completedPayments = await prisma.payment.findMany({
+            where: {
+                booking_id: data.bookingId,
+                payment_status: 'COMPLETED',
+            },
+            select: { amount: true, gateway_response: true },
+        });
+        const totalBasePaid = completedPayments.reduce((sum: number, p: any) => {
+            const gResp = p.gateway_response as any;
+            const baseAmt = (gResp && typeof gResp.base_amount === 'number') ? gResp.base_amount : Number(p.amount || 0);
+            return sum + baseAmt;
+        }, 0);
+        const outstandingTotal = parseFloat(Math.max(0, Number(booking.total_amount || 0) - totalBasePaid).toFixed(2));
+
+        // Calculate base amount based on payment type (ADVANCE vs MILESTONE from 70% pool vs FULL)
+        let targetMilestone: any = null;
+        let baseAmount = 0;
+
+        if (normalizedType === 'MILESTONE') {
+            const milestoneModel = (prisma as any).bookingPauseMilestone;
+            if (data.milestoneId && milestoneModel?.findUnique) {
+                targetMilestone = await milestoneModel.findUnique({ where: { id: data.milestoneId } });
+            } else if (milestoneModel?.findFirst) {
+                targetMilestone = await milestoneModel.findFirst({
+                    where: { booking_id: data.bookingId, status: 'PENDING_OTP', payment_status: 'PENDING' },
+                    orderBy: { created_at: 'desc' },
+                });
+            }
+            if (!targetMilestone || targetMilestone.booking_id !== data.bookingId) {
+                throw new BadRequestError('No pending hold milestone payment found for this booking');
+            }
+            if (targetMilestone.payment_status === 'COMPLETED') {
+                throw new BadRequestError('This hold session has already been paid');
+            }
+            const requestedSessionAmt = Number(targetMilestone.session_amount || 0);
+            baseAmount = parseFloat(Math.min(requestedSessionAmt, outstandingTotal).toFixed(2));
+        } else if (normalizedType === 'ADVANCE') {
+            baseAmount = parseFloat(Math.min(Number(booking.advance_amount || 0) || outstandingTotal, outstandingTotal).toFixed(2));
+        } else {
+            baseAmount = outstandingTotal;
+        }
 
         if (baseAmount <= 0) {
             throw new BadRequestError('No payable balance remaining for this booking');
@@ -156,12 +268,14 @@ export class PaymentService {
                         payment_method: 'WALLET',
                         payment_status: 'COMPLETED',
                         transaction_id: `WALLET_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+                        ...(targetMilestone ? { pause_milestone_id: targetMilestone.id } : {}),
                         gateway_response: {
                             base_amount: baseAmount,
                             platform_fee: platformFee,
                             type: normalizedType,
+                            ...(targetMilestone ? { milestone_id: targetMilestone.id } : {}),
                         } as any,
-                    },
+                    } as any,
                 });
 
                 await this.recalculateAndUpdateBookingPayment(
@@ -172,6 +286,10 @@ export class PaymentService {
 
                 return createdPayment;
             });
+
+            if (targetMilestone) {
+                await this.finalizeMilestonePaymentIfApplicable(payment as any, baseAmount);
+            }
 
             await this.broadcastBookingPaymentUpdate(data.bookingId);
 
@@ -235,11 +353,14 @@ export class PaymentService {
                     payment_method: 'CARD', // Razorpay can be card/UPI/etc
                     payment_status: 'PENDING',
                     razorpay_order_id: order.id,
+                    ...(targetMilestone ? { pause_milestone_id: targetMilestone.id } : {}),
                     gateway_response: {
                         base_amount: baseAmount,
-                        platform_fee: platformFee
+                        platform_fee: platformFee,
+                        type: normalizedType,
+                        ...(targetMilestone ? { milestone_id: targetMilestone.id } : {}),
                     } as any,
-                },
+                } as any,
             });
 
             return {
@@ -287,11 +408,14 @@ export class PaymentService {
                     payment_method: 'CARD', // Generic for Cashfree
                     payment_status: 'PENDING',
                     cashfree_order_id: cashfreeOrderId,
+                    ...(targetMilestone ? { pause_milestone_id: targetMilestone.id } : {}),
                     gateway_response: {
                         base_amount: baseAmount,
-                        platform_fee: platformFee
+                        platform_fee: platformFee,
+                        type: normalizedType,
+                        ...(targetMilestone ? { milestone_id: targetMilestone.id } : {}),
                     } as any,
-                },
+                } as any,
             });
 
             return {
@@ -395,6 +519,9 @@ export class PaymentService {
                 } as any,
             });
         });
+
+        const verifiedRazorBase = (payment.gateway_response as any)?.base_amount ?? payment.amount;
+        await this.finalizeMilestonePaymentIfApplicable(payment as any, Number(verifiedRazorBase));
 
         // If booking was already marked COMPLETED, distribute earnings now
         if (payment.booking.status === 'COMPLETED') {
@@ -511,6 +638,9 @@ export class PaymentService {
                     } as any,
                 });
             });
+
+            const verifiedCfBase = (payment.gateway_response as any)?.base_amount ?? payment.amount;
+            await this.finalizeMilestonePaymentIfApplicable(payment as any, Number(verifiedCfBase));
 
             // If booking was already marked COMPLETED, distribute earnings now
             if (payment.booking.status === 'COMPLETED') {

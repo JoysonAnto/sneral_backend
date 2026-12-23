@@ -121,6 +121,10 @@ model ServicePartner {
   updated_at           DateTime                 @updatedAt
   category_id          String?
   skill_categories     String[]                 @default([])
+  approved_categories  String[]                 @default([])
+  pending_categories   String[]                 @default([])
+  identity_kyc_approved Boolean                 @default(false)
+  availability_before_category_lock PartnerAvailability?
   destination_mode_active Boolean               @default(false)
   home_latitude        Float?
   home_longitude       Float?
@@ -290,6 +294,7 @@ model Category {
   business_partners BusinessPartner[]
   service_partners  ServicePartner[]
   services          Service[]
+  kyc_documents     KycDocument[]
 
   @@index([is_deleted])
   @@map("categories")
@@ -482,6 +487,9 @@ model Booking {
   material_cost         Float                    @default(0)
   material_bill_image   String?
   gst_amount            Float                    @default(0)
+  customer_gst_amount   Float                    @default(0)
+  tds_amount            Float                    @default(0)
+  commission_rate_applied Float?
   start_otp             String?
   is_paused             Boolean                  @default(false)
   pause_otp             String?
@@ -675,6 +683,7 @@ model Transaction {
   user           User                @relation(fields: [user_id], references: [id])
 
   @@index([user_id])
+  @@index([booking_id])
   @@index([type])
   @@index([category])
   @@index([created_at])
@@ -700,12 +709,14 @@ model Payment {
   razorpay_signature       String?
   stripe_payment_intent_id String?       @unique
   cashfree_order_id        String?       @unique
+  pause_milestone_id       String?
   user_id                  String
   booking                  Booking       @relation(fields: [booking_id], references: [id])
   user                     User          @relation(fields: [user_id], references: [id])
 
   @@index([booking_id])
   @@index([payment_status])
+  @@index([pause_milestone_id])
   @@map("payments")
 }
 
@@ -766,6 +777,7 @@ model KycDocument {
   id                  String           @id @default(uuid())
   service_partner_id  String?
   business_partner_id String?
+  category_id         String?
   document_type       String
   document_number     String?
   document_url        String
@@ -781,9 +793,11 @@ model KycDocument {
   updated_at          DateTime         @updatedAt
   business_partner    BusinessPartner? @relation(fields: [business_partner_id], references: [id])
   service_partner     ServicePartner?  @relation(fields: [service_partner_id], references: [id])
+  category            Category?        @relation(fields: [category_id], references: [id], onDelete: SetNull)
 
   @@index([service_partner_id])
   @@index([business_partner_id])
+  @@index([category_id])
   @@index([status])
   @@map("kyc_documents")
 }
@@ -1555,21 +1569,41 @@ model ReferralConfig {
 }
 
 model BookingPauseMilestone {
-  id            String    @id @default(uuid())
-  booking_id    String
-  partner_id    String
-  paused_at     DateTime  @default(now())
-  pause_otp     String?
-  pause_reason  String?
-  pause_images  String[]  @default([])
-  resumed_at    DateTime?
-  resume_otp    String?
-  resume_images String[]  @default([])
-  created_at    DateTime  @default(now())
+  id                          String    @id @default(uuid())
+  booking_id                  String
+  partner_id                  String
+  status                      String    @default("PAUSED") // 'PENDING_OTP' | 'PAUSED' | 'RESUMED' | 'CANCELLED'
+  reason_code                 String?   // 'MISSING_TOOLS' | 'MISSING_MATERIALS' | 'MULTI_DAY_WORK' | 'OTHER'
+  session_started_at          DateTime?
+  paused_at                   DateTime?
+  pause_otp                   String?
+  pause_reason                String?
+  pause_images                String[]  @default([])
+  resumed_at                  DateTime?
+  resume_otp                  String?
+  resume_images               String[]  @default([])
+  worked_minutes              Int       @default(0)
+  worked_hours                Float     @default(0)
+  hourly_rate                 Float     @default(0)
+  session_amount              Float     @default(0)
+  paid_amount                 Float     @default(0)
+  partner_share_amount        Float     @default(0)
+  platform_commission_amount  Float     @default(0)
+  gst_amount                  Float     @default(0)
+  tds_amount                  Float     @default(0)
+  payment_status              String    @default("NOT_REQUIRED") // 'NOT_REQUIRED' | 'PENDING' | 'COMPLETED'
+  payment_id                  String?
+  paid_at                     DateTime?
+  partner_payout_distributed  Boolean   @default(false)
+  post_hold_action            String?   // 'NEXT_JOB' | 'WAIT_RESUME' | 'OFFLINE'
+  created_at                  DateTime  @default(now())
+  updated_at                  DateTime  @updatedAt @default(now())
 
-  booking       Booking   @relation(fields: [booking_id], references: [id], onDelete: Cascade)
+  booking                     Booking   @relation(fields: [booking_id], references: [id], onDelete: Cascade)
 
   @@index([booking_id])
+  @@index([partner_id])
+  @@index([status])
   @@map("booking_pause_milestones")
 }
 

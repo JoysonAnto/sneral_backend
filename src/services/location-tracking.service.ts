@@ -16,6 +16,12 @@ export class LocationTrackingService {
         try {
             const h3Index = SpatialHexHelper.latLngToHex(latitude, longitude);
 
+            // Fetch current availability status so GPS pings never overwrite OFFLINE/BUSY states
+            const currentPartner = await prisma.servicePartner.findUnique({
+                where: { id: partnerId },
+                select: { availability_status: true },
+            }).catch(() => null);
+
             // Update partner's current location and hexagonal spatial index
             await prisma.servicePartner.update({
                 where: { id: partnerId },
@@ -24,7 +30,6 @@ export class LocationTrackingService {
                     current_longitude: longitude,
                     h3_index: h3Index,
                     last_location_update: new Date(),
-                    availability_status: 'AVAILABLE', // Ensure marked as available if updating location
                 },
             });
 
@@ -36,7 +41,7 @@ export class LocationTrackingService {
                     longitude,
                     accuracy,
                     booking_id: bookingId,
-                    is_online: true,
+                    is_online: currentPartner ? currentPartner.availability_status !== 'OFFLINE' : true,
                 },
             });
 

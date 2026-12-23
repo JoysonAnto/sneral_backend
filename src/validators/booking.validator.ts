@@ -47,8 +47,8 @@ export const createBookingValidator = [
         .withMessage('Invalid longitude'),
     body('paymentMethod')
         .optional()
-        .isIn(['CASH', 'CARD', 'UPI', 'WALLET', 'NET_BANKING'])
-        .withMessage('Invalid payment method'),
+        .isIn(['CARD', 'UPI', 'WALLET', 'NET_BANKING', 'CASHFREE', 'RAZORPAY', 'ONLINE'])
+        .withMessage('Cash payment is not supported; use online payment or wallet via the Customer App'),
     body('specialInstructions')
         .optional()
         .trim()
@@ -91,6 +91,7 @@ export const updateBookingStatusValidator = [
             'PARTNER_ARRIVED',
             'ARRIVED',
             'IN_PROGRESS',
+            'PAUSED',
             'COMPLETED',
             'CANCELLED',
             'RATED',

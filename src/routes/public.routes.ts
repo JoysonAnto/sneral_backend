@@ -20,6 +20,18 @@ router.get('/categories', serviceController.getAllCategories);
 
 /**
  * @swagger
+ * /public/earnings-pamphlet:
+ *   get:
+ *     summary: Partner rate card / earnings pamphlet per category (85% net partner payouts)
+ *     tags: [Public]
+ *     responses:
+ *       200:
+ *         description: Earnings pamphlet retrieved
+ */
+router.get('/earnings-pamphlet', serviceController.getPublicEarningsPamphlet);
+
+/**
+ * @swagger
  * /public/services/featured:
  *   get:
  *     summary: Get featured services

@@ -401,6 +401,25 @@ export class BookingController {
         }
     };
 
+    getPausePreview = async (req: Request, res: Response, next: NextFunction) => {
+        try {
+            const partner = await import('../config/database').then(m =>
+                m.default.servicePartner.findUnique({
+                    where: { user_id: req.user!.userId }
+                })
+            );
+
+            if (!partner) {
+                throw new Error('Service partner profile not found');
+            }
+
+            const result = await this.bookingService.getPausePreview(req.params.id, partner.id);
+            res.json(successResponse(result, 'Pause session summary calculated'));
+        } catch (error) {
+            next(error);
+        }
+    };
+
     generatePauseOTP = async (req: Request, res: Response, next: NextFunction) => {
         try {
             const partner = await import('../config/database').then(m =>
@@ -413,9 +432,70 @@ export class BookingController {
                 throw new Error('Service partner profile not found');
             }
 
-            const { reason } = req.body;
-            const otp = await this.bookingService.generatePauseOTP(req.params.id, partner.id, reason);
-            res.json(successResponse({ otp }, 'Pause OTP generated and sent to customer successfully'));
+            const { reason, reasonCode, images, pause_photos } = req.body || {};
+            const photoUrls = Array.isArray(images) ? images : Array.isArray(pause_photos) ? pause_photos : [];
+            if (photoUrls.length > 10) {
+                res.status(400).json({ success: false, error: { code: 'TOO_MANY_PHOTOS', message: 'Maximum 10 photos allowed per upload' } });
+                return;
+            }
+            const result = await this.bookingService.generatePauseOTP(
+                req.params.id,
+                partner.id,
+                reason,
+                reasonCode,
+                photoUrls
+            );
+            res.json(
+                successResponse(
+                    {
+                        milestone: result?.milestone || null,
+                        summary: result?.summary || null,
+                        requiresPayment: Boolean(result?.summary?.requiresPayment),
+                    },
+                    result?.summary?.requiresPayment
+                        ? 'Hold payment request & PIN sent to customer'
+                        : 'Pause OTP generated and sent to customer successfully'
+                )
+            );
+        } catch (error) {
+            next(error);
+        }
+    };
+
+    cancelPauseRequest = async (req: Request, res: Response, next: NextFunction) => {
+        try {
+            const partner = await import('../config/database').then(m =>
+                m.default.servicePartner.findUnique({
+                    where: { user_id: req.user!.userId }
+                })
+            );
+
+            if (!partner) {
+                throw new Error('Service partner profile not found');
+            }
+
+            const result = await this.bookingService.cancelPauseRequest(req.params.id, partner.id);
+            res.json(successResponse(result, result.message));
+        } catch (error) {
+            next(error);
+        }
+    };
+
+    setPostHoldAction = async (req: Request, res: Response, next: NextFunction) => {
+        try {
+            const partner = await import('../config/database').then(m =>
+                m.default.servicePartner.findUnique({
+                    where: { user_id: req.user!.userId }
+                })
+            );
+
+            if (!partner) {
+                throw new Error('Service partner profile not found');
+            }
+
+            const action = String(req.body?.action || '').toUpperCase().trim() as 'NEXT_JOB' | 'WAIT_RESUME' | 'OFFLINE';
+            const result = await this.bookingService.setPostHoldAction(req.params.id, partner.id, action);
+            res.json(successResponse(result, result.message));
         } catch (error) {
             next(error);
         }

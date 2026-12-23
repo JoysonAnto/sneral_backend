@@ -43,6 +43,21 @@ export class KYCController {
             if (files.gstCertificate?.[0]) documents.gstCertificate = files.gstCertificate[0].filename;
             else if (body.gstCertificate) documents.gstCertificate = body.gstCertificate;
 
+            if (files.categoryCertificate?.[0]) documents.categoryCertificate = files.categoryCertificate[0].filename;
+            else if (files.category_certificate?.[0]) documents.categoryCertificate = files.category_certificate[0].filename;
+            else if (body.categoryCertificate || body.category_certificate) {
+                documents.categoryCertificate = body.categoryCertificate || body.category_certificate;
+            }
+            if (body.categoryId || body.category_id) {
+                documents.categoryId = body.categoryId || body.category_id;
+            }
+            if (body.categoryName || body.category_name) {
+                documents.categoryName = body.categoryName || body.category_name;
+            }
+            if (Array.isArray(body.categoryCertificates)) {
+                documents.categoryCertificates = body.categoryCertificates;
+            }
+
             const result = await this.kycService.submitKYC(
                 req.user!.userId,
                 documents,

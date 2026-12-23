@@ -3,9 +3,11 @@ import { PartnerController } from '../controllers/partner.controller';
 import { authenticateToken, authorize } from '../middleware/auth.middleware';
 import prisma from '../config/database';
 import { successResponse } from '../utils/response';
+import { ServiceController } from '../controllers/service.controller';
 
 const router = Router();
 const partnerController = new PartnerController();
+const serviceController = new ServiceController();
 
 // All routes require authentication
 router.use(authenticateToken);
@@ -73,6 +75,12 @@ router.patch(
     partnerController.updateAvailability
 );
 
+router.get(
+    '/earnings-pamphlet',
+    authorize('SERVICE_PARTNER'),
+    serviceController.getPartnerEarningsPamphlet
+);
+
 /**
  * @swagger
  * /partner/services:
@@ -98,10 +106,18 @@ router.get(
                 include: {
                     services: {
                         include: {
-                            service: true
-                        }
-                    }
-                }
+                            service: {
+                                include: {
+                                    category: true,
+                                    packages: {
+                                        where: { is_active: true },
+                                        orderBy: { hours: 'asc' },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
             });
 
             if (!servicePartner) {

@@ -76,6 +76,31 @@ export class AdminController {
         }
     };
 
+    verifyPartnerCategory = async (req: Request, res: Response, next: NextFunction) => {
+        try {
+            const { id } = req.params;
+            const { action, status, categoryId, reason } = req.body;
+            const normalizedStatus = String(action || status || 'APPROVED').toUpperCase() as
+                | 'APPROVED'
+                | 'REJECTED'
+                | 'ACTION_REQUIRED';
+            if (!['APPROVED', 'REJECTED', 'ACTION_REQUIRED'].includes(normalizedStatus)) {
+                res.status(400).json({ success: false, message: 'Invalid action; must be APPROVED, REJECTED, or ACTION_REQUIRED' });
+                return;
+            }
+            const result = await this.kycService.verifyPartnerCategory(
+                id,
+                normalizedStatus,
+                categoryId,
+                reason,
+                req.user!.userId
+            );
+            res.json(successResponse(result, result.message));
+        } catch (error) {
+            next(error);
+        }
+    };
+
     togglePartnerStatus = async (req: Request, res: Response, next: NextFunction) => {
         try {
             const { id } = req.params;
@@ -138,11 +163,21 @@ export class AdminController {
 
     updatePlatformSettings = async (req: Request, res: Response, next: NextFunction) => {
         try {
-            // req.body: { commission_rate?: number, gst_rate?: number, gst_enabled?: boolean }
             const {
                 commission_rate,
                 gst_rate,
                 gst_enabled,
+                gst_borne_by,
+                customer_gst_enabled,
+                customer_gst_rate,
+                tds_enabled,
+                tds_rate,
+                tds_threshold,
+                booking_advance_percent,
+                platform_fee_cashfree,
+                platform_fee_razorpay,
+                platform_fee_stripe,
+                platform_fee_wallet,
                 wallet_promo_max_usage_percent,
                 wallet_customer_kyc_required,
             } = req.body;
@@ -165,12 +200,110 @@ export class AdminController {
                     res.status(400).json({ success: false, message: 'gst_rate must be between 0 and 1 (e.g., 0.18 for 18%)' });
                     return;
                 }
-                updates.push({ key: 'gst_rate', value: rate.toString(), description: `GST Rate (${(rate * 100).toFixed(1)}%)` });
+                updates.push({ key: 'gst_rate', value: rate.toString(), description: `GST on Platform Commission (${(rate * 100).toFixed(1)}%)` });
                 updates.push({ key: 'gst_label', value: `GST (${(rate * 100).toFixed(1)}%)` });
             }
 
             if (gst_enabled !== undefined) {
-                updates.push({ key: 'gst_enabled', value: String(gst_enabled === true || gst_enabled === 'true') });
+                updates.push({
+                    key: 'gst_enabled',
+                    value: String(gst_enabled === true || gst_enabled === 'true'),
+                    description: 'Enable GST on Platform Commission',
+                });
+            }
+
+            if (gst_borne_by !== undefined) {
+                const mode = String(gst_borne_by).toUpperCase() === 'PARTNER' ? 'PARTNER' : 'PLATFORM';
+                updates.push({
+                    key: 'gst_borne_by',
+                    value: mode,
+                    description: 'Who bears GST on platform commission (PLATFORM absorbs vs PARTNER deduction)',
+                });
+            }
+
+            if (customer_gst_enabled !== undefined) {
+                updates.push({
+                    key: 'customer_gst_enabled',
+                    value: String(customer_gst_enabled === true || customer_gst_enabled === 'true'),
+                    description: 'Enable Customer-facing GST on booking invoice',
+                });
+            }
+
+            if (customer_gst_rate !== undefined) {
+                const rate = parseFloat(customer_gst_rate);
+                if (isNaN(rate) || rate < 0 || rate > 1) {
+                    res.status(400).json({ success: false, message: 'customer_gst_rate must be between 0 and 1 (e.g., 0.18 for 18%)' });
+                    return;
+                }
+                updates.push({
+                    key: 'customer_gst_rate',
+                    value: rate.toString(),
+                    description: `Customer Order GST (${(rate * 100).toFixed(1)}%)`,
+                });
+            }
+
+            if (tds_enabled !== undefined) {
+                updates.push({
+                    key: 'tds_enabled',
+                    value: String(tds_enabled === true || tds_enabled === 'true'),
+                    description: 'Enable TDS deduction on partner payouts',
+                });
+            }
+
+            if (tds_rate !== undefined) {
+                const rate = parseFloat(tds_rate);
+                if (isNaN(rate) || rate < 0 || rate > 1) {
+                    res.status(400).json({ success: false, message: 'tds_rate must be between 0 and 1 (e.g., 0.01 for 1%)' });
+                    return;
+                }
+                updates.push({
+                    key: 'tds_rate',
+                    value: rate.toString(),
+                    description: `Partner Payout TDS (${(rate * 100).toFixed(2)}%)`,
+                });
+            }
+
+            if (tds_threshold !== undefined) {
+                const threshold = parseFloat(tds_threshold);
+                if (isNaN(threshold) || threshold < 0) {
+                    res.status(400).json({ success: false, message: 'tds_threshold must be >= 0' });
+                    return;
+                }
+                updates.push({
+                    key: 'tds_threshold',
+                    value: threshold.toString(),
+                    description: `Minimum payout threshold for TDS (₹${threshold})`,
+                });
+            }
+
+            if (booking_advance_percent !== undefined) {
+                const pct = parseFloat(booking_advance_percent);
+                if (isNaN(pct) || pct < 1 || pct > 100) {
+                    res.status(400).json({ success: false, message: 'booking_advance_percent must be between 1 and 100' });
+                    return;
+                }
+                updates.push({
+                    key: 'booking_advance_percent',
+                    value: pct.toString(),
+                    description: `Upfront online booking advance percentage (${pct}%)`,
+                });
+            }
+
+            const feeInputs: [string, any][] = [
+                ['platform_fee_cashfree', platform_fee_cashfree],
+                ['platform_fee_razorpay', platform_fee_razorpay],
+                ['platform_fee_stripe', platform_fee_stripe],
+                ['platform_fee_wallet', platform_fee_wallet],
+            ];
+            for (const [feeKey, rawFee] of feeInputs) {
+                if (rawFee !== undefined) {
+                    const feeVal = parseFloat(rawFee);
+                    if (isNaN(feeVal) || feeVal < 0) {
+                        res.status(400).json({ success: false, message: `${feeKey} must be >= 0` });
+                        return;
+                    }
+                    updates.push({ key: feeKey, value: feeVal.toString(), description: `Gateway fee for ${feeKey}` });
+                }
             }
 
             if (wallet_promo_max_usage_percent !== undefined) {

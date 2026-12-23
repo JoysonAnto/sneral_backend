@@ -3,6 +3,7 @@ import { NotFoundError, BadRequestError } from '../utils/errors';
 import logger from '../utils/logger';
 import { ServicePartner } from '@prisma/client';
 import { SpatialHexHelper } from '../utils/spatial-hex.helper';
+import { getActiveApprovedCategories } from '../utils/category-verification';
 
 interface PartnerWithDistance extends ServicePartner {
     distance: number;
@@ -79,13 +80,13 @@ export class PartnerMatchingService {
         logger.info(`Searching for partners in category: ${serviceItem.service.category.name} (${categoryId})`);
         logger.info(`Booking location: ${bookingLat}, ${bookingLon} [Hex Index: ${bookingHex}]`);
 
-        // Find all available partners matching primary category OR multiple skill categories OR active service competencies
-        const partners = await prisma.servicePartner.findMany({
+        // Find all available partners whose APPROVED & active categories include the requested booking category
+        const candidatePartners = await prisma.servicePartner.findMany({
             where: {
                 OR: [
-                    { category_id: categoryId },
-                    { skill_categories: { has: categoryId } },
-                    { services: { some: { service: { category_id: categoryId }, is_available: true } } }
+                    { approved_categories: { has: categoryId } },
+                    { services: { some: { service: { category_id: categoryId }, is_available: true } } },
+                    { AND: [{ identity_kyc_approved: false }, { category_id: categoryId }, { kyc_status: 'APPROVED' }] },
                 ],
                 availability_status: 'AVAILABLE',
                 partner_status: { notIn: ['SUSPENDED', 'INACTIVE', 'REJECTED'] as any },
@@ -113,6 +114,11 @@ export class PartnerMatchingService {
                 },
             },
         });
+
+        // Double-check strictly against selected ∩ approved_categories so pending/removed categories never leak orders
+        const partners = candidatePartners.filter((p) =>
+            getActiveApprovedCategories(p as any).includes(categoryId)
+        );
 
         logger.info(`Found ${partners.length} multi-skill competent partners in DB for category: ${categoryId}`);
 
@@ -198,14 +204,15 @@ export class PartnerMatchingService {
         const bLng = booking.service_longitude;
         const now = Date.now();
 
-        const busyPartners = await prisma.servicePartner.findMany({
+        const busyCandidates = await prisma.servicePartner.findMany({
             where: {
                 OR: [
-                    { category_id: categoryId },
-                    { skill_categories: { has: categoryId } },
-                    { services: { some: { service: { category_id: categoryId }, is_available: true } } }
+                    { approved_categories: { has: categoryId } },
+                    { services: { some: { service: { category_id: categoryId }, is_available: true } } },
+                    { AND: [{ identity_kyc_approved: false }, { category_id: categoryId }, { kyc_status: 'APPROVED' }] },
                 ],
                 availability_status: 'BUSY',
+                kyc_status: 'APPROVED',
                 partner_status: { notIn: ['SUSPENDED', 'INACTIVE', 'REJECTED'] as any },
                 is_on_hold: false,
                 is_blacklisted: false,
@@ -224,6 +231,10 @@ export class PartnerMatchingService {
                 }
             }
         });
+
+        const busyPartners = busyCandidates.filter((p) =>
+            getActiveApprovedCategories(p as any).includes(categoryId)
+        );
 
         const qualified: PartnerWithDistance[] = [];
 

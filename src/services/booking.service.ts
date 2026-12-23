@@ -7,6 +7,14 @@ import { AdminService } from './admin.service';
 import { fcmService } from './fcm.service';
 import { EmailService } from './email.service';
 import { generateOTP } from '../utils/encryption';
+import { PlatformSettingsService } from './platform-settings.service';
+import {
+    buildNormalizedBookingFinancials,
+    calculateEarningsSplit,
+    DEFAULT_EARNINGS_CONFIG,
+    round2,
+} from '../utils/financials';
+import { getActiveApprovedCategories } from '../utils/category-verification';
 
 const broadcastStatsUpdate = async () => {
     try {
@@ -71,8 +79,14 @@ export class BookingService {
             throw new BadRequestError('No items provided');
         }
 
-        // 1. Fetch all services
-        const serviceIds = data.items.map(item => (item.serviceId || item.service_id) as string).filter(Boolean);
+        if (String(data.paymentMethod || '').toUpperCase().trim() === 'CASH') {
+            throw new BadRequestError('Cash payment is disabled. Please complete payment online or via Wallet in the Customer App.');
+        }
+
+        // 1. Fetch all services (deduplicate IDs so multi-package bookings on the same service work properly)
+        const serviceIds = Array.from(
+            new Set(data.items.map(item => (item.serviceId || item.service_id) as string).filter(Boolean))
+        );
         const services = await prisma.service.findMany({
             where: { id: { in: serviceIds } },
             include: { category: true }
@@ -83,14 +97,16 @@ export class BookingService {
         }
 
         // Fetch any packages referenced in items
-        const packageIds = data.items.map(item => item.packageId || item.package_id).filter(Boolean) as string[];
+        const packageIds = Array.from(
+            new Set(data.items.map(item => item.packageId || item.package_id).filter(Boolean) as string[])
+        );
         const packages = packageIds.length > 0
             ? await prisma.servicePackage.findMany({ where: { id: { in: packageIds } } })
             : [];
         const packageMap = new Map(packages.map(p => [p.id, p]));
 
-        // 2. Group items by Category
-        const itemsByCategory = new Map<string, typeof services>();
+        // 2. Group items by Category preserving each specific requested line item + package
+        const itemsByCategory = new Map<string, Array<{ service: (typeof services)[number]; itemData: BookingItemData }>>();
         const serviceMap = new Map(services.map(s => [s.id, s]));
 
         for (const item of data.items) {
@@ -102,25 +118,18 @@ export class BookingService {
             if (!itemsByCategory.has(categoryId)) {
                 itemsByCategory.set(categoryId, []);
             }
-            itemsByCategory.get(categoryId)!.push(service);
+            itemsByCategory.get(categoryId)!.push({ service, itemData: item });
         }
 
-        // Fetch customer defaults for recipient contact confirmation + advance % setting
-        const [customerRecord, advanceSettingPct] = await Promise.all([
+        // Fetch customer defaults + live earnings/tax/advance settings
+        const [customerRecord, earningsConfig] = await Promise.all([
             prisma.user.findUnique({
                 where: { id: customerId },
                 select: { id: true, full_name: true, phone_number: true },
             }),
-            (async () => {
-                try {
-                    const { PlatformSettingsService, SETTINGS_KEYS } = await import('./platform-settings.service');
-                    const pct = await new PlatformSettingsService().getNumeric(SETTINGS_KEYS.BOOKING_ADVANCE_PERCENT);
-                    return isNaN(pct) ? 30 : Math.min(100, Math.max(0, pct));
-                } catch {
-                    return 30;
-                }
-            })(),
+            new PlatformSettingsService().getEarningsConfig().catch(() => DEFAULT_EARNINGS_CONFIG),
         ]);
+        const advanceSettingPct = earningsConfig.bookingAdvancePercent;
 
         const resolvedContactName = (data.contactName || data.contact_name || customerRecord?.full_name || '').trim() || null;
         const resolvedContactPhone = (data.contactPhone || data.contact_phone || customerRecord?.phone_number || '').trim() || null;
@@ -159,7 +168,7 @@ export class BookingService {
         }
 
         // 3. Create Booking for each Category
-        for (const [_categoryId, categoryServices] of itemsByCategory) {
+        for (const [_categoryId, categoryEntries] of itemsByCategory) {
             // Generate Booking Number
             const bookingNumber = `BK${Date.now()}${Math.floor(Math.random() * 1000)}`;
 
@@ -169,25 +178,29 @@ export class BookingService {
             let totalEstimatedDuration = 0;
             let maxRequiredPartners = Number(data.requiredPartnersCount || data.required_partners_count || 1);
 
-            for (const service of categoryServices) {
-                const itemData = data.items.find(i => (i.serviceId || i.service_id) === service.id)!;
+            for (const { service, itemData } of categoryEntries) {
                 const dynamicMultiplier = data.dynamicMultiplier || 1.0;
                 const pkgId = itemData.packageId || itemData.package_id;
                 const pkg = pkgId ? packageMap.get(pkgId) : null;
                 const unitPrice = pkg ? pkg.price : service.base_price;
-                
-                const itemPartners = Number(itemData.requiredPartnersCount || itemData.required_partners_count || (service.allows_multiple_partners ? itemData.quantity : 1) || 1);
+                const qty = Math.max(1, Number(itemData.quantity || 1));
+
+                const itemPartners = Number(itemData.requiredPartnersCount || itemData.required_partners_count || (service.allows_multiple_partners ? qty : 1) || 1);
                 if (itemPartners > maxRequiredPartners) {
                     maxRequiredPartners = itemPartners;
                 }
 
-                const effectiveMultiplier = (service.allows_multiple_partners && maxRequiredPartners > 1 && itemData.quantity === 1) 
-                    ? maxRequiredPartners 
-                    : itemData.quantity;
-                const lineTotal = unitPrice * dynamicMultiplier * effectiveMultiplier;
+                const effectiveMultiplier = (service.allows_multiple_partners && maxRequiredPartners > 1 && qty === 1)
+                    ? maxRequiredPartners
+                    : qty;
+                const lineTotal = round2(unitPrice * dynamicMultiplier * effectiveMultiplier);
 
-                originalSubtotal += lineTotal;
-                totalEstimatedDuration += pkg ? Math.round(pkg.hours * 60) : service.duration;
+                originalSubtotal = round2(originalSubtotal + lineTotal);
+
+                // Multiply shift/slot duration by quantity when 1 partner executes multiple shifts sequentially (e.g., 2 × 8h shifts = 16 hrs)
+                const baseItemMinutes = pkg ? Math.round(Number(pkg.hours) * 60) : (service.duration || 60);
+                const durationMultiplier = service.allows_multiple_partners ? 1 : qty;
+                totalEstimatedDuration += baseItemMinutes * durationMultiplier;
 
                 bookingItemsData.push({
                     service_id: service.id,
@@ -202,14 +215,28 @@ export class BookingService {
             const bookingDiscount = appliedCoupon ? Math.min(remainingCouponDiscount, originalSubtotal) : 0;
             remainingCouponDiscount -= bookingDiscount;
 
-            const totalAmount = Math.max(0, originalSubtotal - bookingDiscount);
-            const advanceAmount = parseFloat(((totalAmount * advanceSettingPct) / 100).toFixed(2));
-            const remainingAmount = parseFloat((totalAmount - advanceAmount).toFixed(2));
+            const discountedSubtotal = round2(Math.max(0, originalSubtotal - bookingDiscount));
+            const customerGstAmount = earningsConfig.customerGstEnabled && earningsConfig.customerGstRate > 0
+                ? round2(discountedSubtotal * earningsConfig.customerGstRate)
+                : 0;
+            const totalAmount = round2(discountedSubtotal + customerGstAmount);
+            const advanceAmount = round2((totalAmount * advanceSettingPct) / 100);
+            const remainingAmount = round2(totalAmount - advanceAmount);
 
-            const computedEstDuration = totalEstimatedDuration > 0 ? totalEstimatedDuration : categoryServices.reduce((acc, s) => acc + s.duration, 0);
+            const computedEstDuration = totalEstimatedDuration > 0
+                ? totalEstimatedDuration
+                : categoryEntries.reduce((acc, e) => acc + (e.service.duration || 60), 0);
             const computedHourlyRate = computedEstDuration > 0
-                ? parseFloat((originalSubtotal / Math.max(0.5, computedEstDuration / 60)).toFixed(2))
-                : parseFloat(originalSubtotal.toFixed(2));
+                ? round2(originalSubtotal / Math.max(0.5, computedEstDuration / 60))
+                : round2(originalSubtotal);
+
+            const requestedPaymentMethod = String(data.paymentMethod || '').toUpperCase().trim();
+            const normalizedPaymentMethod =
+                requestedPaymentMethod === 'WALLET'
+                    ? 'WALLET'
+                    : requestedPaymentMethod === 'CARD' || requestedPaymentMethod === 'NET_BANKING'
+                        ? requestedPaymentMethod
+                        : 'UPI';
 
             // Create Booking Record
             const booking = await prisma.booking.create({
@@ -226,14 +253,13 @@ export class BookingService {
                     contact_name: resolvedContactName,
                     contact_phone: resolvedContactPhone,
                     total_amount: totalAmount,
+                    customer_gst_amount: customerGstAmount,
                     advance_amount: advanceAmount,
                     remaining_amount: remainingAmount,
                     hourly_rate: computedHourlyRate,
                     coupon_id: bookingDiscount > 0 && appliedCoupon ? appliedCoupon.id : null,
                     discount_amount: bookingDiscount,
-                    payment_method: (['CASHFREE', 'RAZORPAY', 'STRIPE', 'ONLINE'].includes(String(data.paymentMethod || '').toUpperCase())
-                        ? 'UPI'
-                        : data.paymentMethod) as any,
+                    payment_method: normalizedPaymentMethod as any,
                     payment_status: 'PENDING',
                     special_instructions: data.specialInstructions,
                     business_partner_id: data.businessPartnerId,
@@ -275,11 +301,6 @@ export class BookingService {
                         bookingDiscount,
                         originalSubtotal
                     );
-
-                    // If CASH payment, confirm immediately
-                    if (data.paymentMethod === 'CASH') {
-                        await couponService.confirmCouponRedemption(booking.id);
-                    }
                 } catch (redemptionErr) {
                     logger.error(`Failed to record coupon redemption for booking ${booking.id}:`, redemptionErr);
                 }
@@ -294,22 +315,28 @@ export class BookingService {
                     const { promoUsed } = await walletService.applyPromoWalletForBooking(
                         customerId,
                         booking.id,
-                        booking.total_amount
+                        discountedSubtotal
                     );
                     if (promoUsed > 0) {
-                        const updatedTotal = parseFloat(Math.max(0, booking.total_amount - promoUsed).toFixed(2));
-                        const updatedAdvance = parseFloat(((updatedTotal * advanceSettingPct) / 100).toFixed(2));
-                        const updatedRemaining = parseFloat((updatedTotal - updatedAdvance).toFixed(2));
+                        const nextDiscountedSub = round2(Math.max(0, discountedSubtotal - promoUsed));
+                        const nextCustomerGst = earningsConfig.customerGstEnabled && earningsConfig.customerGstRate > 0
+                            ? round2(nextDiscountedSub * earningsConfig.customerGstRate)
+                            : 0;
+                        const updatedTotal = round2(nextDiscountedSub + nextCustomerGst);
+                        const updatedAdvance = round2((updatedTotal * advanceSettingPct) / 100);
+                        const updatedRemaining = round2(updatedTotal - updatedAdvance);
                         await prisma.booking.update({
                             where: { id: booking.id },
                             data: {
                                 total_amount: updatedTotal,
+                                customer_gst_amount: nextCustomerGst,
                                 advance_amount: updatedAdvance,
                                 remaining_amount: updatedRemaining,
                                 wallet_promo_discount: promoUsed,
                             } as any,
                         });
                         booking.total_amount = updatedTotal;
+                        (booking as any).customer_gst_amount = nextCustomerGst;
                         booking.advance_amount = updatedAdvance;
                         booking.remaining_amount = updatedRemaining;
                         (booking as any).wallet_promo_discount = promoUsed;
@@ -481,7 +508,7 @@ export class BookingService {
                 currentRadius: 2.0,
                 attempt,
                 maxAttempts: 3,
-                message: 'Searching for nearby experts within 2 km...'
+                message: 'Finding available service partners within 2 km...'
             });
 
             if (partners.length === 0) {
@@ -490,6 +517,13 @@ export class BookingService {
             }
 
             const serviceItem = booking.items[0];
+            const earningsConfig = await new PlatformSettingsService().getEarningsConfig().catch(() => DEFAULT_EARNINGS_CONFIG);
+            const expectedSplit = calculateEarningsSplit({
+                totalAmount: Number(booking.total_amount || 0),
+                materialCost: Number((booking as any).material_cost || 0),
+                customerGstAmount: Number((booking as any).customer_gst_amount || 0),
+                config: earningsConfig,
+            });
 
             // Notify all matching partners via Socket.IO
             for (const partner of partners) {
@@ -511,6 +545,10 @@ export class BookingService {
                         location: booking.service_address,
                         amount: Number(booking.total_amount),
                         price: Number(booking.total_amount),
+                        partnerEarning: expectedSplit.partnerNetEarning,
+                        partnerNetEarning: expectedSplit.partnerNetEarning,
+                        partnerShareRate: expectedSplit.partnerShareRate,
+                        platformCommission: expectedSplit.platformCommission,
                         durationMinutes,
                         durationHours,
                         scheduledDate: booking.scheduled_date,
@@ -570,6 +608,7 @@ export class BookingService {
             include: {
                 items: {
                     include: {
+                        package: true,
                         service: {
                             include: {
                                 category: true,
@@ -700,6 +739,11 @@ export class BookingService {
             b.longitude = null;
         }
 
+        const earningsConfig = await new PlatformSettingsService().getEarningsConfig().catch(() => DEFAULT_EARNINGS_CONFIG);
+        const financials = buildNormalizedBookingFinancials(b, earningsConfig);
+        Object.assign(b, financials);
+
+        b.scheduledDate = b.scheduled_date;
         b.isScheduled = b.is_scheduled;
         b.bookingType = b.booking_type === 'SCHEDULED' ? 'scheduled' : 'instant';
         b.scheduledDateTime = b.scheduled_date_time;
@@ -707,13 +751,10 @@ export class BookingService {
         b.searchAttempt = (b.retry_count || 0) + 1;
         b.maxSearchAttempts = 3;
         b.startedAt = b.started_at || null;
-        b.estimatedDuration = b.estimated_duration ?? 60;
-        b.extraHours = b.extra_hours ?? 0;
-        b.extraHoursAmount = b.extra_hours_amount ?? 0;
         b.hourlyRate = (typeof b.hourly_rate === 'number' && b.hourly_rate > 0)
             ? Number(b.hourly_rate)
             : this.resolveBookingHourlyRate(b);
-        b.workHours = Number(((b.estimated_duration || 60) / 60).toFixed(1));
+        b.workHours = financials.totalHours;
 
         const acceptedTimestamp = b.partner_accepted_at || b.partner_assigned_at || null;
         b.partnerAcceptedAt = acceptedTimestamp;
@@ -724,6 +765,8 @@ export class BookingService {
         b.etaMinutes = b.estimatedArrivalTime
             ? Math.max(0, Math.ceil((new Date(b.estimatedArrivalTime).getTime() - Date.now()) / 60000))
             : null;
+
+        this.enrichPauseMilestonesFields(b, userRole);
 
         if (b.partner) {
             const partnerPhoto = b.partner.user?.profile?.avatar_url || null;
@@ -817,8 +860,9 @@ export class BookingService {
                     }
                 ];
 
-                // If approved and has a category, also see unassigned searching jobs in that category (never unpaid PENDING bookings)
-                if (currentPartner.kyc_status === 'APPROVED' && currentPartner.category_id) {
+                // If approved and has active approved categories, see unassigned searching jobs strictly in those categories
+                const activeApprovedCategories = getActiveApprovedCategories(currentPartner as any);
+                if (currentPartner.kyc_status === 'APPROVED' && activeApprovedCategories.length > 0) {
                     orConditions.push({
                         AND: [
                             { partner_id: null },
@@ -828,7 +872,7 @@ export class BookingService {
                                     { status: 'PENDING', payment_status: { not: 'PENDING' } },
                                 ],
                             },
-                            { items: { some: { service: { category_id: currentPartner.category_id } } } }
+                            { items: { some: { service: { category_id: { in: activeApprovedCategories } } } } }
                         ]
                     });
                 }
@@ -859,7 +903,7 @@ export class BookingService {
         if (status) {
             const validStatuses = [
                 'PENDING', 'SEARCHING_PARTNER', 'PARTNER_ASSIGNED', 'PARTNER_ACCEPTED',
-                'IN_PROGRESS', 'COMPLETED', 'CANCELLED', 'RATED',
+                'IN_PROGRESS', 'PAUSED', 'COMPLETED', 'CANCELLED', 'RATED',
                 'PARTNER_NOT_FOUND', 'PENDING_ASSIGNMENT', 'PARTNER_ARRIVED'
             ];
 
@@ -899,9 +943,11 @@ export class BookingService {
                     take: (userRole === 'SERVICE_PARTNER' && status === 'SEARCHING_PARTNER') ? 100 : limit, // Fetch more for radius filtering
                     orderBy: { created_at: 'desc' },
                     include: {
-                        items: { include: { service: { include: { category: true } } } },
+                        items: { include: { package: true, service: { include: { category: true } } } },
                         customer: { select: { id: true, email: true, full_name: true, phone_number: true, profile: true } },
                         partner: { include: { user: { select: { id: true, full_name: true, phone_number: true } } } },
+                        business_partner: { select: { commission_rate: true } },
+                        pause_milestones: { orderBy: { created_at: 'desc' } },
                     },
                 }),
                 prisma.booking.count({ where }),
@@ -958,14 +1004,17 @@ export class BookingService {
         console.log('🔍 [DEBUG] getAllBookings - Total count:', total);
 
         const isAdmin = userRole === 'SUPER_ADMIN' || userRole === 'ADMIN';
+        const earningsConfig = await new PlatformSettingsService().getEarningsConfig().catch(() => DEFAULT_EARNINGS_CONFIG);
 
         const result = {
             bookings: bookings.map((b: any) => {
                 const isSelf = b.customer_id === userId || b.partner?.user_id === userId;
                 const showCoordinates = isSelf || isAdmin || (b.status !== 'SEARCHING_PARTNER' && b.status !== 'PENDING' && b.partner_id !== null);
-
-                return {
+                const financials = buildNormalizedBookingFinancials(b, earningsConfig);
+                const enriched: any = {
                     ...b,
+                    ...financials,
+                    scheduledDate: b.scheduled_date,
                     latitude: showCoordinates ? b.service_latitude : null,
                     longitude: showCoordinates ? b.service_longitude : null,
                     isScheduled: b.is_scheduled,
@@ -973,6 +1022,8 @@ export class BookingService {
                     scheduledDateTime: b.scheduled_date_time,
                     distance: b.distance_km ? `${b.distance_km.toFixed(1)} km` : "Nearby"
                 };
+                this.enrichPauseMilestonesFields(enriched, userRole);
+                return enriched;
             }),
             pagination: {
                 page,
@@ -985,9 +1036,16 @@ export class BookingService {
         if (userRole === 'SERVICE_PARTNER' && status === 'SEARCHING_PARTNER') {
             (result as any).bookings = result.bookings.map((b: any) => ({
                 id: b.id,
+                bookingNumber: b.booking_number,
                 serviceName: b.items[0]?.service?.name || 'Service',
                 category: b.items[0]?.service?.category?.name || 'Category',
                 price: b.total_amount,
+                totalAmount: b.totalAmount,
+                partnerEarning: b.partnerNetEarning,
+                partnerNetEarning: b.partnerNetEarning,
+                partnerShareRate: b.partnerShareRate,
+                durationHours: b.totalHours,
+                estimatedDuration: b.estimatedDuration,
                 address: b.service_address,
                 latitude: b.latitude,
                 longitude: b.longitude,
@@ -1091,6 +1149,7 @@ export class BookingService {
             }
         }
 
+        return updatedBooking;
     }
 
     async addMaterialCost(
@@ -1605,6 +1664,45 @@ export class BookingService {
             throw new NotFoundError('Booking not found');
         }
 
+        // Enforce partner KYC & approved category gate before allowing claim
+        const claimingPartner = await prisma.servicePartner.findUnique({
+            where: { id: partnerId },
+        });
+        if (!claimingPartner) {
+            throw new UnauthorizedError('Service partner profile not found');
+        }
+        if (claimingPartner.kyc_status !== 'APPROVED') {
+            throw new UnauthorizedError(
+                'Your account or selected work category is pending Admin verification. Please complete verification or switch back to an approved category.'
+            );
+        }
+        const bookingCategoryId = booking.items?.[0]?.service?.category_id;
+        if (bookingCategoryId) {
+            const approvedActive = getActiveApprovedCategories(claimingPartner as any);
+            if (!approvedActive.includes(bookingCategoryId)) {
+                throw new UnauthorizedError(
+                    'This work category is pending Admin verification for your profile. Please wait for approval before accepting orders in this category.'
+                );
+            }
+        }
+
+        // Prevent claiming overlapping active non-paused jobs (PAUSED/On-Hold orders explicitly do NOT block new flash jobs)
+        if (typeof (prisma.booking as any)?.findFirst === 'function') {
+            const blockingActiveJob = await prisma.booking.findFirst({
+                where: {
+                    id: { not: bookingId },
+                    partner_id: partnerId,
+                    status: { in: ['PARTNER_ASSIGNED', 'PARTNER_ACCEPTED', 'PARTNER_ARRIVED', 'IN_PROGRESS'] },
+                },
+                select: { id: true, booking_number: true, status: true },
+            });
+            if (blockingActiveJob) {
+                throw new BadRequestError(
+                    `You already have an active order (#${blockingActiveJob.booking_number}). Complete or put it on hold before accepting another order.`
+                );
+            }
+        }
+
         const requiredCount = booking.required_partners_count || 1;
         const activeBookingPartners = await prisma.bookingPartner.findMany({
             where: {
@@ -1680,6 +1778,14 @@ export class BookingService {
 
         // BROADCAST: Notify other partners that this job is no longer available if all slots filled
         if (isAllClaimed) {
+            if (typeof prisma.servicePartner?.update === 'function') {
+                await prisma.servicePartner
+                    .update({
+                        where: { id: partnerId },
+                        data: { availability_status: 'BUSY' },
+                    })
+                    .catch(() => undefined);
+            }
             const categoryId = booking.items[0]?.service?.category_id;
             if (categoryId) {
                 this.broadcastJobTaken(bookingId, categoryId);
@@ -1855,17 +1961,37 @@ export class BookingService {
             throw new UnauthorizedError('You are not authorized to extend hours for this booking');
         }
 
-        if (booking.status !== 'IN_PROGRESS') {
-            throw new BadRequestError('Hours can only be extended while work is in progress (after Start OTP)');
+        const isPaused = booking.status === 'PAUSED' || Boolean((booking as any).is_paused);
+        if (booking.status !== 'IN_PROGRESS' && !isPaused) {
+            throw new BadRequestError('Hours can only be extended while work is in progress or paused between shifts (after Start OTP)');
         }
 
-        const hourlyRate = this.resolveBookingHourlyRate(booking);
-        const extraCharge = parseFloat((hourlyRate * hours).toFixed(2));
+        const primaryService = (booking as any).items?.[0]?.service;
+        const primaryServiceId = primaryService?.id;
+        const matchingShiftPkg = primaryServiceId
+            ? await prisma.servicePackage.findFirst({
+                where: { service_id: primaryServiceId, hours, is_active: true },
+            })
+            : null;
+
+        const earningsConfig = await new PlatformSettingsService().getEarningsConfig().catch(() => DEFAULT_EARNINGS_CONFIG);
+        const hourlyRate = matchingShiftPkg
+            ? round2(Number(matchingShiftPkg.price) / hours)
+            : this.resolveBookingHourlyRate(booking);
+        const extraSubtotal = matchingShiftPkg
+            ? round2(Number(matchingShiftPkg.price))
+            : round2(hourlyRate * hours);
+        const extraGst = earningsConfig.customerGstEnabled && earningsConfig.customerGstRate > 0
+            ? round2(extraSubtotal * earningsConfig.customerGstRate)
+            : 0;
+        const extraCharge = round2(extraSubtotal + extraGst);
+
         const previousTotal = Number(booking.total_amount || 0);
-        const newTotalAmount = parseFloat((previousTotal + extraCharge).toFixed(2));
-        const newRemainingAmount = parseFloat((Number(booking.remaining_amount || 0) + extraCharge).toFixed(2));
-        const newExtraHours = parseFloat((Number((booking as any).extra_hours || 0) + hours).toFixed(2));
-        const newExtraHoursAmount = parseFloat((Number((booking as any).extra_hours_amount || 0) + extraCharge).toFixed(2));
+        const newTotalAmount = round2(previousTotal + extraCharge);
+        const newCustomerGstAmount = round2(Number((booking as any).customer_gst_amount || 0) + extraGst);
+        const newRemainingAmount = round2(Number(booking.remaining_amount || 0) + extraCharge);
+        const newExtraHours = round2(Number((booking as any).extra_hours || 0) + hours);
+        const newExtraHoursAmount = round2(Number((booking as any).extra_hours_amount || 0) + extraSubtotal);
         const baseEstMinutes = Number((booking as any).estimated_duration || 0) > 0
             ? Number((booking as any).estimated_duration)
             : 60;
@@ -1878,6 +2004,7 @@ export class BookingService {
                     hourly_rate: hourlyRate,
                     extra_hours: newExtraHours,
                     extra_hours_amount: newExtraHoursAmount,
+                    customer_gst_amount: newCustomerGstAmount,
                     estimated_duration: newEstimatedDuration,
                     total_amount: newTotalAmount,
                     remaining_amount: newRemainingAmount,
@@ -2032,16 +2159,9 @@ export class BookingService {
         }
 
         const b = booking as any;
-        const extraHours = Number(b.extra_hours || 0);
-        const extraHoursAmount = Number(b.extra_hours_amount || 0);
-        const materialCost = Number(b.material_cost || 0);
-        const overtimeCharge = Number(b.overtime_charge || 0);
-        const discountAmount = Number(b.discount_amount || 0) + Number(b.wallet_promo_discount || 0);
-        const totalPayable = Number(b.total_amount || 0);
-        const baseServiceAmount = Math.max(
-            0,
-            parseFloat((totalPayable - extraHoursAmount - materialCost - overtimeCharge).toFixed(2))
-        );
+        const earningsConfig = await new PlatformSettingsService().getEarningsConfig().catch(() => DEFAULT_EARNINGS_CONFIG);
+        const financials = buildNormalizedBookingFinancials(b, earningsConfig);
+        const totalPayable = financials.totalAmount;
         const totalPaid = (b.payments || []).reduce((sum: number, p: any) => {
             const baseAmt = p.gateway_response && typeof p.gateway_response.base_amount === 'number'
                 ? p.gateway_response.base_amount
@@ -2056,20 +2176,31 @@ export class BookingService {
             status: b.status,
             issuedAt: b.invoice?.issued_at || b.completed_at || new Date(),
             serviceName: b.items?.[0]?.service?.name || 'Home Service',
-            estimatedDurationMinutes: b.estimated_duration || 0,
-            actualDurationMinutes: b.actual_duration || null,
+            bookedHours: financials.bookedHours,
+            extraHours: financials.extraHours,
+            totalHours: financials.totalHours,
+            estimatedDurationMinutes: financials.estimatedDuration,
+            actualDurationMinutes: financials.actualDurationMinutes,
+            actualHoursFormatted: financials.actualHoursFormatted,
             hourlyRate: b.hourly_rate ?? this.resolveBookingHourlyRate(b),
             breakdown: {
-                baseServiceAmount,
-                extraHours,
-                extraHoursAmount,
-                materialCost,
-                overtimeCharge,
-                discountAmount,
-                subtotalBeforeDiscount: parseFloat((totalPayable + discountAmount).toFixed(2)),
+                baseServiceAmount: financials.baseServiceAmount,
+                extraHours: financials.extraHours,
+                extraHoursAmount: financials.extraHoursAmount,
+                materialCost: financials.materialCost,
+                overtimeCharge: financials.overtimeCharge,
+                discountAmount: financials.discountAmount,
+                customerGstAmount: financials.customerGstAmount,
+                taxAmount: financials.customerGstAmount,
+                subtotalBeforeDiscount: round2(totalPayable + financials.discountAmount - financials.customerGstAmount),
                 finalTotalAmount: totalPayable,
-                totalPaid: parseFloat(totalPaid.toFixed(2)),
-                remainingAmount: Math.max(0, parseFloat((totalPayable - totalPaid).toFixed(2))),
+                totalPaid: round2(totalPaid),
+                remainingAmount: round2(Math.max(0, totalPayable - totalPaid)),
+                platformCommissionRate: financials.platformCommissionRate,
+                platformCommissionAmount: financials.platformCommissionAmount,
+                partnerShareRate: financials.partnerShareRate,
+                tdsAmount: financials.tdsAmount,
+                partnerNetEarning: financials.partnerNetEarning,
             },
             customer: b.customer ? { id: b.customer.id, name: b.customer.full_name } : null,
             partner: b.partner ? { id: b.partner.id, name: b.partner.user?.full_name } : null,
@@ -2334,10 +2465,11 @@ export class BookingService {
         }
 
         const rawMethod = (method || '').toUpperCase().trim();
-        let normalizedMethod: 'CASH' | 'WALLET' | 'UPI' = 'UPI';
-        if (rawMethod === 'CASH') normalizedMethod = 'CASH';
-        else if (rawMethod === 'WALLET') normalizedMethod = 'WALLET';
-        else if (['ONLINE', 'CASHFREE', 'RAZORPAY', 'UPI', 'CARD'].includes(rawMethod)) normalizedMethod = 'UPI';
+        let normalizedMethod: 'WALLET' | 'UPI' = 'UPI';
+        if (rawMethod === 'CASH') {
+            throw new BadRequestError('Cash payment is disabled. All payments must be completed online or via Wallet in the Customer App.');
+        } else if (rawMethod === 'WALLET') normalizedMethod = 'WALLET';
+        else if (['ONLINE', 'CASHFREE', 'RAZORPAY', 'UPI', 'CARD', 'NET_BANKING'].includes(rawMethod)) normalizedMethod = 'UPI';
         else throw new BadRequestError('Unsupported payment method');
 
         const updated = await prisma.booking.update({
@@ -2362,6 +2494,32 @@ export class BookingService {
         return updated;
     }
 
+    private computeDurationAndOvertime(booking: any, completedAt: Date = new Date()) {
+        const startedAt = booking.started_at || booking.updated_at || completedAt;
+        const pausedMs = ((booking as any).pause_milestones || []).reduce((acc: number, m: any) => {
+            if (!m?.paused_at || m?.status === 'PENDING_OTP' || m?.status === 'CANCELLED') return acc;
+            const endPause = m.resumed_at ? new Date(m.resumed_at).getTime() : completedAt.getTime();
+            const startPause = new Date(m.paused_at).getTime();
+            return acc + Math.max(0, endPause - startPause);
+        }, 0);
+        const activeWorkingMs = Math.max(0, completedAt.getTime() - new Date(startedAt).getTime() - pausedMs);
+        const actualDurationMinutes = Math.max(1, Math.ceil(activeWorkingMs / (1000 * 60)));
+
+        const estimatedDuration = (booking as any).estimated_duration || 0;
+        const existingOvertime = Number((booking as any).overtime_charge || 0);
+        let overtimeCharge = existingOvertime;
+
+        if (existingOvertime === 0 && estimatedDuration > 0 && actualDurationMinutes > estimatedDuration + 15) {
+            const overtimeMinutes = actualDurationMinutes - (estimatedDuration + 15);
+            const serviceItem = (booking as any).items?.[0];
+            const serviceBasePrice = serviceItem?.service?.base_price || 0;
+            const chargePer15Min = serviceBasePrice * 0.1;
+            overtimeCharge = round2(Math.ceil(overtimeMinutes / 15) * chargePer15Min);
+        }
+
+        return { actualDurationMinutes, overtimeCharge };
+    }
+
     /**
      * Verify completion OTP and complete booking
      */
@@ -2370,6 +2528,7 @@ export class BookingService {
             where: { id: bookingId },
             include: {
                 business_partner: true,
+                pause_milestones: true,
                 items: {
                     include: {
                         service: true,
@@ -2396,35 +2555,36 @@ export class BookingService {
             throw new BadRequestError('Invalid OTP. Please ask the customer for the correct code.');
         }
 
-        // Enforce online/wallet payment completion for all non-CASH bookings
-        if (booking.payment_method !== 'CASH') {
-            const completedPayments = await prisma.payment.findMany({
-                where: {
-                    booking_id: bookingId,
+        // Check online/wallet settlement strictly (100% Customer App digital payment; zero Cash collection)
+        const completedPayments = await prisma.payment.findMany({
+            where: {
+                booking_id: bookingId,
+                payment_status: 'COMPLETED',
+            },
+        });
+        const totalBasePaid = completedPayments.reduce((sum: number, p: any) => {
+            const gResp = p.gateway_response as any;
+            const baseAmt = (gResp && typeof gResp.base_amount === 'number') ? gResp.base_amount : p.amount;
+            return sum + baseAmt;
+        }, 0);
+        const expectedTotal = Number((booking as any).total_amount || 0);
+        const unpaidBalance = round2(Math.max(0, expectedTotal - totalBasePaid));
+        const isSettledByAmount = unpaidBalance <= 0.5;
+
+        if (booking.payment_status !== 'COMPLETED' && !isSettledByAmount) {
+            throw new BadRequestError(
+                `Online payment is pending (₹${unpaidBalance.toFixed(0)} due in the Customer App). Please ask the customer to complete payment before verifying OTP.`
+            );
+        }
+
+        if (booking.payment_status !== 'COMPLETED' && isSettledByAmount) {
+            await prisma.booking.update({
+                where: { id: bookingId },
+                data: {
                     payment_status: 'COMPLETED',
+                    remaining_amount: 0,
                 },
             });
-            const totalBasePaid = completedPayments.reduce((sum: number, p: any) => {
-                const gResp = p.gateway_response as any;
-                const baseAmt = (gResp && typeof gResp.base_amount === 'number') ? gResp.base_amount : p.amount;
-                return sum + baseAmt;
-            }, 0);
-            const expectedTotal = Number((booking as any).total_amount || 0);
-            const isSettledByAmount = totalBasePaid >= Math.max(0, expectedTotal - 0.5);
-
-            if (booking.payment_status !== 'COMPLETED' && !isSettledByAmount) {
-                throw new BadRequestError('Online payment is pending. Please ask the customer to complete payment before verifying OTP.');
-            }
-
-            if (booking.payment_status !== 'COMPLETED' && isSettledByAmount) {
-                await prisma.booking.update({
-                    where: { id: bookingId },
-                    data: {
-                        payment_status: 'COMPLETED',
-                        remaining_amount: 0,
-                    },
-                });
-            }
         }
 
         // Check if service photos were uploaded
@@ -2450,14 +2610,208 @@ export class BookingService {
         return await this.completeBooking(bookingId, partnerId);
     }
 
+    private enrichPauseMilestonesFields(b: any, viewerRole?: string) {
+        const allMilestones = Array.isArray(b.pause_milestones) ? b.pause_milestones : [];
+        const pendingPauseMilestone = allMilestones.find((m: any) => m.status === 'PENDING_OTP') || null;
+        const activePauseMilestone = allMilestones.find((m: any) => m.status === 'PAUSED' && !m.resumed_at) || null;
+        const settledMilestonesAmount = round2(
+            allMilestones
+                .filter((m: any) => m.payment_status === 'COMPLETED')
+                .reduce((s: number, m: any) => s + Number(m.paid_amount || 0), 0)
+        );
+        const settledPartnerShare = round2(
+            allMilestones
+                .filter((m: any) => m.partner_payout_distributed)
+                .reduce((s: number, m: any) => s + Number(m.partner_share_amount || 0), 0)
+        );
+
+        const isPendingPaymentLock =
+            Boolean(pendingPauseMilestone) &&
+            Number(pendingPauseMilestone.session_amount || 0) > 0 &&
+            pendingPauseMilestone.payment_status !== 'COMPLETED';
+
+        const sanitizedMilestones = allMilestones.map((m: any) => {
+            const hideOtp =
+                viewerRole === 'SERVICE_PARTNER' ||
+                (m.status === 'PENDING_OTP' && Number(m.session_amount || 0) > 0 && m.payment_status !== 'COMPLETED');
+            return hideOtp ? { ...m, pause_otp: null, resume_otp: null } : m;
+        });
+
+        const safePending = sanitizedMilestones.find((m: any) => m.id === pendingPauseMilestone?.id) || null;
+        const safeActive = sanitizedMilestones.find((m: any) => m.id === activePauseMilestone?.id) || null;
+
+        b.pause_milestones = sanitizedMilestones;
+        b.pendingPauseMilestone = safePending;
+        b.activePauseMilestone = safeActive;
+        b.settledMilestonesAmount = settledMilestonesAmount;
+        b.settledPartnerShare = settledPartnerShare;
+
+        if (viewerRole === 'SERVICE_PARTNER' || isPendingPaymentLock) {
+            b.pause_otp = null;
+            b.pauseOtp = null;
+        } else {
+            b.pauseOtp = b.pause_otp || safePending?.pause_otp || null;
+        }
+
+        if (viewerRole === 'SERVICE_PARTNER') {
+            b.resume_otp = null;
+            b.resumeOtp = null;
+        } else {
+            b.resumeOtp = b.resume_otp || null;
+        }
+    }
+
+    private async restoreAvailabilityIfNoActiveJobs(partnerId: string) {
+        try {
+            if (typeof prisma.servicePartner?.findUnique !== 'function' || typeof prisma.servicePartner?.update !== 'function') {
+                return;
+            }
+            const partner = await prisma.servicePartner.findUnique({ where: { id: partnerId } });
+            if (!partner || partner.kyc_status !== 'APPROVED' || partner.is_on_hold || partner.is_blacklisted) {
+                return;
+            }
+            if (partner.availability_status === 'OFFLINE') return;
+            const otherActiveCount = typeof (prisma.booking as any)?.count === 'function'
+                ? await prisma.booking.count({
+                    where: {
+                        partner_id: partnerId,
+                        status: { in: ['PARTNER_ASSIGNED', 'PARTNER_ACCEPTED', 'PARTNER_ARRIVED', 'IN_PROGRESS'] },
+                    },
+                })
+                : 0;
+            if (otherActiveCount === 0) {
+                await prisma.servicePartner.update({
+                    where: { id: partnerId },
+                    data: { availability_status: 'AVAILABLE' },
+                });
+            }
+        } catch (err) {
+            logger.warn(`Failed restoring partner availability for ${partnerId}:`, err);
+        }
+    }
+
     /**
-     * Generate OTP for pausing/holding a service (Multi-day job progression)
+     * Strictly computes active worked hours and due amount for the current in-progress session.
+     * The 30% upfront advance stays reserved until final job completion — so completed session
+     * hours are billed strictly from the remaining unpaid balance pool (e.g. the remaining 70%).
      */
-    async generatePauseOTP(bookingId: string, partnerId: string, reason?: string): Promise<string> {
+    private async computePauseSessionSummary(booking: any, now: Date = new Date()) {
+        const allMilestones = Array.isArray(booking.pause_milestones) ? booking.pause_milestones : [];
+        const resumedMilestones = allMilestones
+            .filter((m: any) => m?.resumed_at && m?.status !== 'CANCELLED')
+            .sort((a: any, b: any) => new Date(b.resumed_at).getTime() - new Date(a.resumed_at).getTime());
+
+        const sessionStartedAt = resumedMilestones[0]?.resumed_at
+            ? new Date(resumedMilestones[0].resumed_at)
+            : new Date(booking.started_at || booking.updated_at || now);
+
+        const workedMs = Math.max(0, now.getTime() - sessionStartedAt.getTime());
+        const workedMinutes = Math.floor(workedMs / 60000);
+        const workedHours = round2(workedMinutes / 60);
+
+        const totalAmount = round2(Number(booking.total_amount || 0));
+        const materialCost = round2(Number(booking.material_cost || 0));
+        const overtimeCharge = round2(Number(booking.overtime_charge || 0));
+        const estDurationMins = Math.max(15, Number(booking.estimated_duration || 60));
+        const billableServiceTotal = Math.max(0, totalAmount - materialCost - overtimeCharge);
+        const derivedRate = billableServiceTotal > 0
+            ? round2(billableServiceTotal / Math.max(0.25, estDurationMins / 60))
+            : this.resolveBookingHourlyRate(booking);
+
+        // Apply < 15 min grace window when holding immediately for missing tools/materials
+        const rawSessionAmount = workedMinutes < 15
+            ? 0
+            : Math.round((workedMinutes / 60) * derivedRate);
+
+        const completedPayments = await prisma.payment.findMany({
+            where: { booking_id: booking.id, payment_status: 'COMPLETED' },
+        });
+        const totalBasePaid = completedPayments.reduce((sum: number, p: any) => {
+            const gResp = p.gateway_response as any;
+            const baseAmt = (gResp && typeof gResp.base_amount === 'number') ? gResp.base_amount : Number(p.amount || 0);
+            return sum + baseAmt;
+        }, 0);
+
+        // Total unpaid on order keeps upfront advance (inside totalBasePaid) reserved for end-of-job reconciliation
+        const unpaidRemaining = round2(Math.max(0, totalAmount - totalBasePaid));
+        const sessionAmount = round2(Math.min(rawSessionAmount, unpaidRemaining));
+
+        const earningsConfig = await new PlatformSettingsService().getEarningsConfig().catch(() => DEFAULT_EARNINGS_CONFIG);
+        const customerGst = Number(booking.customer_gst_amount || 0);
+        const custGstPortion = totalAmount > 0 && customerGst > 0
+            ? round2(sessionAmount * (customerGst / totalAmount))
+            : 0;
+        const split = calculateEarningsSplit({
+            totalAmount: sessionAmount,
+            materialCost: 0,
+            customerGstAmount: custGstPortion,
+            commissionRateOverride: booking.business_partner?.commission_rate,
+            config: earningsConfig,
+        });
+
+        return {
+            sessionStartedAt,
+            workedMinutes,
+            workedHours,
+            hourlyRate: derivedRate,
+            rawSessionAmount,
+            sessionAmount,
+            totalAmount,
+            advanceAmountHeldForEnd: round2(Number(booking.advance_amount || 0)),
+            totalBasePaid: round2(totalBasePaid),
+            remainingPoolBeforeHold: unpaidRemaining,
+            remainingAfterHold: round2(Math.max(0, unpaidRemaining - sessionAmount)),
+            requiresPayment: sessionAmount > 0,
+            graceApplied: workedMinutes < 15,
+            estimatedPartnerShare: split.partnerNetEarning,
+            estimatedPlatformFee: split.platformCommission,
+        };
+    }
+
+    async getPausePreview(bookingId: string, partnerId: string) {
         const booking = await prisma.booking.findUnique({
             where: { id: bookingId },
-            include: { customer: true }
+            include: {
+                items: { include: { service: true, package: true } },
+                pause_milestones: { orderBy: { created_at: 'desc' } },
+                business_partner: { select: { commission_rate: true } },
+            } as any,
         });
+
+        if (!booking) throw new NotFoundError('Booking not found');
+        if (booking.partner_id !== partnerId) throw new UnauthorizedError('Not assigned to this booking');
+        if (booking.status !== 'IN_PROGRESS') {
+            throw new BadRequestError('Can only preview hold for an order currently in progress');
+        }
+
+        const summary = await this.computePauseSessionSummary(booking);
+        const existingPending = ((booking as any).pause_milestones || []).find((m: any) => m.status === 'PENDING_OTP') || null;
+        return {
+            ...summary,
+            pendingMilestone: existingPending ? { ...existingPending, pause_otp: null } : null,
+        };
+    }
+
+    /**
+     * Generate OTP & create/update pending hold milestone with strict timer billing
+     */
+    async generatePauseOTP(
+        bookingId: string,
+        partnerId: string,
+        reason?: string,
+        reasonCode?: string,
+        images: string[] = []
+    ): Promise<any> {
+        const booking = (await prisma.booking.findUnique({
+            where: { id: bookingId },
+            include: {
+                customer: true,
+                partner: { select: { user_id: true } },
+                items: { include: { service: true, package: true } },
+                pause_milestones: { orderBy: { created_at: 'desc' } },
+                business_partner: { select: { commission_rate: true } },
+            },
+        })) as any;
 
         if (!booking) {
             throw new NotFoundError('Booking not found');
@@ -2471,12 +2825,80 @@ export class BookingService {
             throw new BadRequestError('Can only pause a job that is currently in progress');
         }
 
-        const otp = generateOTP(4);
+        const existingPending = ((booking as any).pause_milestones || []).find((m: any) => m.status === 'PENDING_OTP') || null;
+        const otp = (existingPending?.pause_otp && booking.pause_otp === existingPending.pause_otp)
+            ? existingPending.pause_otp
+            : generateOTP(4);
+
+        const summary = await this.computePauseSessionSummary(booking);
+        const cleanImages = Array.isArray(images) && images.length > 0
+            ? images
+            : (existingPending?.pause_images || []);
+        const cleanReason = reason?.trim() || existingPending?.pause_reason || 'Order placed on hold';
+        const cleanReasonCode = reasonCode || existingPending?.reason_code || 'MULTI_DAY_WORK';
+
+        let milestone: any = null;
+        const milestoneModel = (prisma as any).bookingPauseMilestone;
+
+        // If pending milestone is already PAID, lock its paid session_amount & COMPLETED payment_status
+        const keepPaidState = existingPending?.payment_status === 'COMPLETED';
+        const resolvedSessionAmount = keepPaidState ? Number(existingPending.session_amount || 0) : summary.sessionAmount;
+        const resolvedPaymentStatus = keepPaidState
+            ? 'COMPLETED'
+            : resolvedSessionAmount > 0
+                ? 'PENDING'
+                : 'NOT_REQUIRED';
+
+        if (milestoneModel) {
+            if (existingPending && milestoneModel.update) {
+                milestone = await milestoneModel.update({
+                    where: { id: existingPending.id },
+                    data: {
+                        pause_otp: otp,
+                        pause_reason: cleanReason,
+                        reason_code: cleanReasonCode,
+                        pause_images: cleanImages,
+                        ...(keepPaidState
+                            ? {}
+                            : {
+                                session_started_at: summary.sessionStartedAt,
+                                worked_minutes: summary.workedMinutes,
+                                worked_hours: summary.workedHours,
+                                hourly_rate: summary.hourlyRate,
+                                session_amount: resolvedSessionAmount,
+                                payment_status: resolvedPaymentStatus,
+                            }),
+                    },
+                });
+            } else if (milestoneModel.create) {
+                milestone = await milestoneModel.create({
+                    data: {
+                        booking_id: bookingId,
+                        partner_id: partnerId,
+                        status: 'PENDING_OTP',
+                        reason_code: cleanReasonCode,
+                        session_started_at: summary.sessionStartedAt,
+                        paused_at: null,
+                        pause_otp: otp,
+                        pause_reason: cleanReason,
+                        pause_images: cleanImages,
+                        worked_minutes: summary.workedMinutes,
+                        worked_hours: summary.workedHours,
+                        hourly_rate: summary.hourlyRate,
+                        session_amount: resolvedSessionAmount,
+                        payment_status: resolvedPaymentStatus,
+                        partner_payout_distributed: false,
+                    },
+                });
+            }
+        }
 
         await prisma.booking.update({
             where: { id: bookingId },
             data: { pause_otp: otp } as any,
         });
+
+        const requiresPayment = resolvedSessionAmount > 0 && resolvedPaymentStatus !== 'COMPLETED';
 
         if (booking.customer?.email) {
             try {
@@ -2485,7 +2907,9 @@ export class BookingService {
                     otp,
                     booking.booking_number,
                     booking.customer.full_name,
-                    reason
+                    requiresPayment
+                        ? `${cleanReason} (Completed hours bill due: ₹${resolvedSessionAmount})`
+                        : cleanReason
                 );
             } catch (err) {
                 logger.error('Failed to send pause OTP email:', err);
@@ -2493,27 +2917,115 @@ export class BookingService {
         }
 
         try {
+            const notifMsg = requiresPayment
+                ? `Partner requested to hold #${booking.booking_number} (${cleanReason}). Please pay ₹${resolvedSessionAmount} for ${summary.workedHours}h completed work in the Snearal App to unlock your Hold PIN.`
+                : `Your partner requested to hold booking #${booking.booking_number} (${cleanReason}). Hold PIN is ${otp}.`;
+
             await this.notificationService.createNotification(
                 booking.customer_id,
                 'GENERAL',
-                'Job Pause Verification OTP',
-                `Your partner requested to pause today's work on booking #${booking.booking_number}. OTP is ${otp}.`,
-                { bookingId: booking.id, otp, type: 'PAUSE_OTP' }
+                requiresPayment ? 'Pay Completed Hours to Hold Order' : 'Order Hold Verification PIN',
+                notifMsg,
+                {
+                    bookingId: booking.id,
+                    type: 'PAUSE_OTP',
+                    ...(requiresPayment ? { sessionAmount: resolvedSessionAmount, milestoneId: milestone?.id } : { otp }),
+                }
             );
         } catch (error) {
             logger.error('Failed to create pause notification:', error);
         }
 
-        return otp;
+        try {
+            const io = getIO();
+            const safeMilestoneForPartner = milestone ? { ...milestone, pause_otp: null } : null;
+            const customerPayload = {
+                bookingId: booking.id,
+                bookingNumber: booking.booking_number,
+                milestone: milestone
+                    ? { ...milestone, pause_otp: requiresPayment ? null : otp }
+                    : null,
+                requiresPayment,
+                sessionAmount: resolvedSessionAmount,
+                workedHours: summary.workedHours,
+                workedMinutes: summary.workedMinutes,
+                pauseOtp: requiresPayment ? null : otp,
+                reason: cleanReason,
+                reasonCode: cleanReasonCode,
+            };
+            io.of('/customer').to(booking.customer_id).emit('booking:pause_requested', customerPayload);
+            io.of('/customer').to(`booking:${booking.id}`).emit('booking:pause_requested', customerPayload);
+            io.of('/partner').to((booking as any).partner?.user_id || partnerId).emit('booking:pause_requested', {
+                ...customerPayload,
+                pauseOtp: null,
+                milestone: safeMilestoneForPartner,
+            });
+            const updatedFresh = await prisma.booking.findUnique({
+                where: { id: bookingId },
+                include: { customer: true, partner: { include: { user: true } } },
+            });
+            if (updatedFresh) this.broadcastBookingUpdate(updatedFresh);
+        } catch (sockErr) {
+            logger.warn(`Socket broadcast failed on generatePauseOTP ${bookingId}:`, sockErr);
+        }
+
+        return {
+            otp,
+            milestone: milestone ? { ...milestone, pause_otp: null } : null,
+            summary: {
+                ...summary,
+                sessionAmount: resolvedSessionAmount,
+                requiresPayment,
+                paymentStatus: resolvedPaymentStatus,
+            },
+        };
+    }
+
+    async cancelPauseRequest(bookingId: string, partnerId: string) {
+        const booking = await prisma.booking.findUnique({
+            where: { id: bookingId },
+            include: { pause_milestones: { where: { status: 'PENDING_OTP' } } } as any,
+        });
+        if (!booking) throw new NotFoundError('Booking not found');
+        if (booking.partner_id !== partnerId) throw new UnauthorizedError('Not assigned to this booking');
+
+        const pendingList = (booking as any).pause_milestones || [];
+        const paidPending = pendingList.find((m: any) => m.payment_status === 'COMPLETED' && Number(m.paid_amount || 0) > 0);
+        if (paidPending) {
+            throw new BadRequestError('Customer has already paid for this hold session. Please ask the customer for their Pause PIN to place the order on hold.');
+        }
+
+        if (pendingList.length > 0 && typeof (prisma as any).bookingPauseMilestone?.updateMany === 'function') {
+            await (prisma as any).bookingPauseMilestone.updateMany({
+                where: { booking_id: bookingId, status: 'PENDING_OTP', payment_status: { not: 'COMPLETED' } },
+                data: { status: 'CANCELLED', pause_otp: null },
+            });
+        }
+
+        await prisma.booking.update({
+            where: { id: bookingId },
+            data: { pause_otp: null } as any,
+        });
+
+        try {
+            const io = getIO();
+            io.of('/customer').to(booking.customer_id).emit('booking:pause_cancelled', { bookingId });
+            io.of('/customer').to(`booking:${bookingId}`).emit('booking:pause_cancelled', { bookingId });
+        } catch {}
+
+        return { message: 'Hold request cancelled. Job timer continues.', bookingId };
     }
 
     /**
-     * Verify Pause OTP and place job on hold / paused status with photos
+     * Verify Pause OTP (after enforcing customer completed-hours payment when due) and place job on hold
      */
     async verifyPauseJob(bookingId: string, partnerId: string, otp: string, images: string[] = [], reason?: string) {
         const booking = await prisma.booking.findUnique({
             where: { id: bookingId },
-            include: { customer: true }
+            include: {
+                customer: true,
+                pause_milestones: { orderBy: { created_at: 'desc' } },
+            } as any,
         });
 
         if (!booking) {
@@ -2528,22 +3040,64 @@ export class BookingService {
             throw new BadRequestError('Booking must be in progress to be paused');
         }
 
-        if (!booking.pause_otp || booking.pause_otp !== otp) {
+        const pendingMilestone = ((booking as any).pause_milestones || []).find((m: any) => m.status === 'PENDING_OTP') || null;
+        if (
+            pendingMilestone &&
+            Number(pendingMilestone.session_amount || 0) > 0 &&
+            pendingMilestone.payment_status !== 'COMPLETED'
+        ) {
+            throw new BadRequestError(
+                `Online payment of ₹${Number(pendingMilestone.session_amount).toFixed(0)} for completed hours is pending in the Customer App. Ask customer to pay first before entering Pause PIN.`
+            );
+        }
+
+        if (!booking.pause_otp || booking.pause_otp !== String(otp || '').trim()) {
             throw new BadRequestError('Invalid Pause OTP. Please ask the customer for the correct verification code.');
         }
 
-        // Create milestone
-        const milestone = await prisma.bookingPauseMilestone.create({
-            data: {
-                booking_id: bookingId,
-                partner_id: partnerId,
-                pause_otp: otp,
-                pause_reason: reason || 'Multi-day work hold',
-                pause_images: images || [],
-            }
-        });
+        const mergedImages = (Array.isArray(images) && images.length > 0)
+            ? images
+            : (pendingMilestone?.pause_images || []);
+        const resolvedReason = reason?.trim() || pendingMilestone?.pause_reason || 'Order on hold (Multi-day / materials)';
 
-        // Update booking status
+        let milestone: any;
+        if (pendingMilestone) {
+            milestone = await prisma.bookingPauseMilestone.update({
+                where: { id: pendingMilestone.id },
+                data: {
+                    status: 'PAUSED',
+                    paused_at: new Date(),
+                    pause_otp: otp,
+                    pause_reason: resolvedReason,
+                    ...(mergedImages.length > 0 ? { pause_images: mergedImages } : {}),
+                } as any,
+            });
+        } else {
+            milestone = await prisma.bookingPauseMilestone.create({
+                data: {
+                    booking_id: bookingId,
+                    partner_id: partnerId,
+                    status: 'PAUSED',
+                    paused_at: new Date(),
+                    pause_otp: otp,
+                    pause_reason: resolvedReason,
+                    pause_images: mergedImages,
+                    payment_status: 'NOT_REQUIRED',
+                } as any,
+            });
+        }
+
+        // Temporarily hold partner BUSY during immediate post-hold choice popup so flash alerts don't overlap the modal
+        if (typeof prisma.servicePartner?.update === 'function') {
+            await prisma.servicePartner
+                .update({
+                    where: { id: partnerId },
+                    data: { availability_status: 'BUSY' },
+                })
+                .catch(() => undefined);
+        }
+
+        // Update booking status to PAUSED (stays pending in Order History for resumption)
         const updatedBooking = await prisma.booking.update({
             where: { id: bookingId },
             data: {
@@ -2552,34 +3106,46 @@ export class BookingService {
                 pause_otp: null,
             },
             include: {
-                pause_milestones: true,
+                pause_milestones: { orderBy: { created_at: 'desc' } },
                 customer: true,
                 partner: { include: { user: true } }
             }
         });
 
-        // Update assigned partner status
         await prisma.bookingPartner.updateMany({
             where: { booking_id: bookingId, partner_id: partnerId },
             data: { status: 'PAUSED' }
         });
 
-        // Add status history
         await prisma.bookingStatusHistory.create({
             data: {
                 booking_id: bookingId,
                 status: 'PAUSED',
                 changed_by: partnerId,
-                notes: `Job paused with customer OTP. Reason: ${reason || 'Multi-day job'}`
+                notes: `Order placed on hold (${resolvedReason}). Worked ${milestone.worked_hours || 0}h, collected ₹${milestone.paid_amount || 0}.`
             }
         });
+
+        this.broadcastBookingUpdate(updatedBooking);
+
+        try {
+            const io = getIO();
+            const pausedEvt = {
+                bookingId: updatedBooking.id,
+                bookingNumber: updatedBooking.booking_number,
+                status: 'PAUSED',
+                milestone,
+            };
+            io.of('/customer').to(booking.customer_id).emit('booking:paused', pausedEvt);
+            io.of('/customer').to(`booking:${updatedBooking.id}`).emit('booking:paused', pausedEvt);
+        } catch {}
 
         try {
             await this.notificationService.createNotification(
                 booking.customer_id,
                 'GENERAL',
-                'Job Paused (Resuming Tomorrow)',
-                `Booking #${booking.booking_number} is now on hold. Work will resume with customer verification.`,
+                'Order On Hold',
+                `Booking #${booking.booking_number} is now on hold (${resolvedReason}). It stays saved so work can resume cleanly with PIN verification.`,
                 { bookingId: booking.id }
             );
         } catch (error) {
@@ -2587,9 +3153,80 @@ export class BookingService {
         }
 
         return {
-            message: 'Job paused successfully. Status updated to PAUSED.',
+            message: 'Job placed on hold successfully.',
             booking: updatedBooking,
             milestone
+        };
+    }
+
+    /**
+     * Record partner's post-hold availability choice (Go for Next Order | Wait & Resume | Go Offline)
+     */
+    async setPostHoldAction(
+        bookingId: string,
+        partnerId: string,
+        action: 'NEXT_JOB' | 'WAIT_RESUME' | 'OFFLINE'
+    ) {
+        const booking = await prisma.booking.findUnique({
+            where: { id: bookingId },
+            include: { pause_milestones: { orderBy: { created_at: 'desc' } } } as any,
+        });
+        if (!booking) throw new NotFoundError('Booking not found');
+        if (booking.partner_id !== partnerId) throw new UnauthorizedError('Not assigned to this booking');
+
+        const partner = await prisma.servicePartner.findUnique({ where: { id: partnerId } });
+        if (!partner) throw new NotFoundError('Service partner not found');
+
+        let nextAvailability: 'AVAILABLE' | 'BUSY' | 'OFFLINE' = 'BUSY';
+        if (action === 'NEXT_JOB') {
+            const activeApproved = getActiveApprovedCategories(partner as any);
+            if (partner.kyc_status !== 'APPROVED' || activeApproved.length === 0) {
+                throw new BadRequestError('Work category approval is required to go online for flash jobs.');
+            }
+            const blockingCount = typeof (prisma.booking as any)?.count === 'function'
+                ? await prisma.booking.count({
+                    where: {
+                        id: { not: bookingId },
+                        partner_id: partnerId,
+                        status: { in: ['PARTNER_ASSIGNED', 'PARTNER_ACCEPTED', 'PARTNER_ARRIVED', 'IN_PROGRESS'] },
+                    },
+                })
+                : 0;
+            if (blockingCount > 0) {
+                throw new BadRequestError('You already have another active job running.');
+            }
+            nextAvailability = 'AVAILABLE';
+        } else if (action === 'OFFLINE') {
+            nextAvailability = 'OFFLINE';
+        }
+
+        const latestPausedMilestone = ((booking as any).pause_milestones || []).find((m: any) => m.status === 'PAUSED') || null;
+        if (latestPausedMilestone && typeof (prisma as any).bookingPauseMilestone?.update === 'function') {
+            await (prisma as any).bookingPauseMilestone.update({
+                where: { id: latestPausedMilestone.id },
+                data: { post_hold_action: action },
+            });
+        }
+
+        const updatedPartner = await prisma.servicePartner.update({
+            where: { id: partnerId },
+            data: {
+                availability_status: nextAvailability,
+                last_location_update: new Date(),
+                ...(nextAvailability === 'OFFLINE' ? { went_offline_at: new Date() } : { went_offline_at: null }),
+            },
+        });
+
+        return {
+            bookingId,
+            action,
+            availabilityStatus: updatedPartner.availability_status,
+            message:
+                action === 'NEXT_JOB'
+                    ? 'You are now Online for flash jobs while your held order stays saved in Order History.'
+                    : action === 'WAIT_RESUME'
+                        ? 'Waiting on held order. New flash job alerts paused until you resume or go online.'
+                        : 'You are now Offline. Your held order remains saved in Order History to resume later.',
         };
     }
 
@@ -2612,6 +3249,23 @@ export class BookingService {
 
         if (booking.status !== 'PAUSED') {
             throw new BadRequestError('Booking must be in PAUSED status to generate a Resume OTP');
+        }
+
+        // Guard against active concurrent flash jobs before resuming a held order
+        if (typeof (prisma.booking as any)?.findFirst === 'function') {
+            const activeOther = await prisma.booking.findFirst({
+                where: {
+                    id: { not: bookingId },
+                    partner_id: partnerId,
+                    status: { in: ['PARTNER_ASSIGNED', 'PARTNER_ACCEPTED', 'PARTNER_ARRIVED', 'IN_PROGRESS'] },
+                },
+                select: { id: true, booking_number: true },
+            });
+            if (activeOther) {
+                throw new BadRequestError(
+                    `Please finish or hold your current active order (#${activeOther.booking_number}) before resuming this held order.`
+                );
+            }
         }
 
         const otp = generateOTP(4);
@@ -2646,6 +3300,11 @@ export class BookingService {
             logger.error('Failed to create resume notification:', error);
         }
 
+        this.broadcastBookingUpdate(await prisma.booking.findUnique({
+            where: { id: bookingId },
+            include: { customer: true, partner: { include: { user: true } } },
+        }));
+
         return otp;
     }
 
@@ -2670,13 +3329,29 @@ export class BookingService {
             throw new BadRequestError('Booking must be PAUSED to resume');
         }
 
+        if (typeof (prisma.booking as any)?.findFirst === 'function') {
+            const activeOther = await prisma.booking.findFirst({
+                where: {
+                    id: { not: bookingId },
+                    partner_id: partnerId,
+                    status: { in: ['PARTNER_ASSIGNED', 'PARTNER_ACCEPTED', 'PARTNER_ARRIVED', 'IN_PROGRESS'] },
+                },
+                select: { id: true, booking_number: true },
+            });
+            if (activeOther) {
+                throw new BadRequestError(
+                    `Please finish or hold your current active order (#${activeOther.booking_number}) before resuming this held order.`
+                );
+            }
+        }
+
         if (!booking.resume_otp || booking.resume_otp !== otp) {
             throw new BadRequestError('Invalid Resume OTP. Please ask the customer for the correct verification code.');
         }
 
         // Find active milestone
         const latestMilestone = await prisma.bookingPauseMilestone.findFirst({
-            where: { booking_id: bookingId, resumed_at: null },
+            where: { booking_id: bookingId, resumed_at: null, status: 'PAUSED' } as any,
             orderBy: { created_at: 'desc' }
         });
 
@@ -2684,11 +3359,22 @@ export class BookingService {
             await prisma.bookingPauseMilestone.update({
                 where: { id: latestMilestone.id },
                 data: {
+                    status: 'RESUMED',
                     resumed_at: new Date(),
                     resume_otp: otp,
                     resume_images: images || [],
-                }
+                } as any
             });
+        }
+
+        // Mark partner BUSY on the resumed order
+        if (typeof prisma.servicePartner?.update === 'function') {
+            await prisma.servicePartner
+                .update({
+                    where: { id: partnerId },
+                    data: { availability_status: 'BUSY' },
+                })
+                .catch(() => undefined);
         }
 
         // Transition booking back to IN_PROGRESS
@@ -2700,7 +3386,7 @@ export class BookingService {
                 resume_otp: null,
             },
             include: {
-                pause_milestones: true,
+                pause_milestones: { orderBy: { created_at: 'desc' } },
                 customer: true,
                 partner: { include: { user: true } }
             }
@@ -2719,6 +3405,14 @@ export class BookingService {
                 notes: 'Job resumed by partner with customer verification code'
             }
         });
+
+        this.broadcastBookingUpdate(updatedBooking);
+
+        try {
+            const io = getIO();
+            io.of('/customer').to(booking.customer_id).emit('booking:resumed', { bookingId: booking.id, status: 'IN_PROGRESS' });
+            io.of('/customer').to(`booking:${booking.id}`).emit('booking:resumed', { bookingId: booking.id, status: 'IN_PROGRESS' });
+        } catch {}
 
         try {
             await this.notificationService.createNotification(
@@ -2820,35 +3514,17 @@ export class BookingService {
             throw new BadRequestError('Booking must be in progress to complete');
         }
 
-        // Record active working duration (excluding paused overnight intervals)
-        const completedAt = new Date();
-        const startedAt = booking.started_at || booking.updated_at;
-        const pausedMs = ((booking as any).pause_milestones || []).reduce((acc: number, m: any) => {
-            if (!m?.paused_at) return acc;
-            const endPause = m.resumed_at ? new Date(m.resumed_at).getTime() : completedAt.getTime();
-            const startPause = new Date(m.paused_at).getTime();
-            return acc + Math.max(0, endPause - startPause);
-        }, 0);
-        const activeWorkingMs = Math.max(0, completedAt.getTime() - startedAt.getTime() - pausedMs);
-        const actualDurationMinutes = Math.ceil(activeWorkingMs / (1000 * 60));
+        // Record active working duration (excluding paused intervals between multi-day/multi-shift work)
+        const { actualDurationMinutes, overtimeCharge } = this.computeDurationAndOvertime(booking);
+        const alreadyAddedOvertime = Number((booking as any).overtime_charge || 0);
+        const incrementalOvertime = Math.max(0, overtimeCharge - alreadyAddedOvertime);
+        const finalTotalAmount = round2(Number(booking.total_amount || 0) + incrementalOvertime);
 
-        // Calculate Overtime Charges only beyond estimatedDuration (includes added +1/+3/+5/+8 hours) + 15-min grace
-        let finalTotalAmount = booking.total_amount;
-        let overtimeCharge = 0;
-        const estimatedDuration = (booking as any).estimated_duration || 0;
-
-        if (estimatedDuration > 0 && actualDurationMinutes > estimatedDuration + 15) {
-            const overtimeMinutes = actualDurationMinutes - (estimatedDuration + 15);
-            const serviceItem = (booking as any).items?.[0];
-            const serviceBasePrice = serviceItem?.service?.base_price || 0;
-            const chargePer15Min = serviceBasePrice * 0.1;
-            overtimeCharge = parseFloat((Math.ceil(overtimeMinutes / 15) * chargePer15Min).toFixed(2));
-            finalTotalAmount = parseFloat((finalTotalAmount + overtimeCharge).toFixed(2));
-
-            logger.info(`Booking ${booking.booking_number} completed with overtime: ${overtimeMinutes} mins. Charge: ${overtimeCharge}`);
+        if (incrementalOvertime > 0) {
+            logger.info(`Booking ${booking.booking_number} completed with overtime charge: ₹${incrementalOvertime}`);
         }
 
-        // Calculate unpaid balance from actual completed payments (not just advance_amount)
+        // Calculate unpaid balance from verified digital payments in Customer App (no offline cash auto-settlement)
         const completedPayments = await prisma.payment.findMany({
             where: {
                 booking_id: bookingId,
@@ -2860,9 +3536,8 @@ export class BookingService {
             const baseAmt = (gResp && typeof gResp.base_amount === 'number') ? gResp.base_amount : p.amount;
             return sum + baseAmt;
         }, 0);
-        const rawUnpaid = Math.max(0, Number((finalTotalAmount - totalBasePaid).toFixed(2)));
+        const rawUnpaid = round2(Math.max(0, finalTotalAmount - totalBasePaid));
         const unpaidRemaining = (booking.payment_status === 'COMPLETED' || rawUnpaid <= 0.5) ? 0 : rawUnpaid;
-        const isCashSettlement = !booking.payment_method || booking.payment_method === 'CASH';
 
         await prisma.booking.update({
             where: { id: bookingId },
@@ -2870,64 +3545,53 @@ export class BookingService {
                 actual_duration: actualDurationMinutes,
                 overtime_charge: overtimeCharge,
                 total_amount: finalTotalAmount,
-                remaining_amount: isCashSettlement ? 0 : unpaidRemaining,
+                remaining_amount: unpaidRemaining,
+                ...(unpaidRemaining === 0 ? { payment_status: 'COMPLETED' } : {}),
                 completion_otp: null,
                 start_otp: null,
             } as any
         });
 
-        // Record Cash Payment if payment method is CASH or unspecified
-        if (isCashSettlement) {
-            if (unpaidRemaining > 0) {
-                // Create payment record strictly for the unpaid remaining balance
-                await prisma.payment.create({
-                    data: {
-                        booking_id: bookingId,
-                        user_id: booking.customer_id,
-                        amount: unpaidRemaining,
-                        payment_method: 'CASH',
-                        payment_status: 'COMPLETED',
-                        paid_at: new Date(),
-                        transaction_id: `CASH_${Date.now()}`
-                    }
-                });
-
-                // Create transaction record
-                await prisma.transaction.create({
-                    data: {
-                        user_id: booking.customer_id,
-                        booking_id: bookingId,
-                        type: 'BOOKING_PAYMENT',
-                        amount: unpaidRemaining,
-                        description: `Cash payment for remaining balance of booking #${booking.booking_number}`,
-                        balance_before: 0,
-                        balance_after: 0,
-                        category: 'DEBIT',
-                        status: 'COMPLETED'
-                    } as any
-                });
-            }
-
-            // Update booking payment status
-            await prisma.booking.update({
-                where: { id: bookingId },
-                data: {
-                    payment_status: 'COMPLETED',
-                    payment_method: 'CASH',
-                    remaining_amount: 0,
-                }
+        // Cancel any stray unverified PENDING_OTP hold requests cleanly
+        if (
+            ((booking as any).pause_milestones || []).some((m: any) => m.status === 'PENDING_OTP') &&
+            typeof (prisma as any).bookingPauseMilestone?.updateMany === 'function'
+        ) {
+            await (prisma as any).bookingPauseMilestone.updateMany({
+                where: { booking_id: bookingId, status: 'PENDING_OTP', payment_status: { not: 'COMPLETED' } },
+                data: { status: 'CANCELLED', pause_otp: null },
             });
         }
 
-        // ---------------------------------------------------------
-        // Financial Split Logic has been moved to WalletService.distributeEarnings
-        // which is triggered by updateBookingStatus('COMPLETED')
-        // ---------------------------------------------------------
+        // Update partner stats
+        await prisma.servicePartner.update({
+            where: { id: partnerId },
+            data: {
+                total_bookings: { increment: 1 },
+                completed_bookings: { increment: 1 },
+            },
+        });
 
-        // Create or update combined Final Invoice (Base + Add-On Hours + Materials + Overtime - Discounts)
-        const discountTotal = parseFloat((Number((booking as any).discount_amount || 0) + Number((booking as any).wallet_promo_discount || 0)).toFixed(2));
-        const invoiceSubtotal = parseFloat((finalTotalAmount + discountTotal).toFixed(2));
-        const invoiceTax = parseFloat(Number((booking as any).gst_amount || 0).toFixed(2));
+        // Transition status & execute WalletService.distributeEarnings (85% partner share + tax/TDS audit)
+        const completedBookingResult = await this.updateBookingStatus(
+            bookingId,
+            'COMPLETED',
+            partnerId,
+            'Service completed'
+        );
+
+        // Restore partner availability to AVAILABLE unless they went OFFLINE or have another active job
+        await this.restoreAvailabilityIfNoActiveJobs(partnerId);
+
+        // Fetch fresh stamped booking values and write final Invoice with accurate gst_amount & customer_gst_amount
+        const settledBooking = await prisma.booking.findUnique({ where: { id: bookingId } }) as any;
+        const discountTotal = round2(
+            Number(settledBooking?.discount_amount || 0) + Number(settledBooking?.wallet_promo_discount || 0)
+        );
+        const invoiceTax = round2(
+            Number(settledBooking?.customer_gst_amount || 0) + Number(settledBooking?.gst_amount || 0)
+        );
+        const invoiceSubtotal = round2(Math.max(0, finalTotalAmount + discountTotal - Number(settledBooking?.customer_gst_amount || 0)));
 
         if ((booking as any).invoice) {
             await prisma.invoice.update({
@@ -2953,21 +3617,7 @@ export class BookingService {
             });
         }
 
-        // Update partner stats
-        await prisma.servicePartner.update({
-            where: { id: partnerId },
-            data: {
-                total_bookings: { increment: 1 },
-                completed_bookings: { increment: 1 },
-            },
-        });
-
-        return await this.updateBookingStatus(
-            bookingId,
-            'COMPLETED',
-            partnerId,
-            'Service completed'
-        );
+        return completedBookingResult;
     }
 
     async cancelBooking(bookingId: string, userId: string, role: string, reason: string) {
@@ -3012,9 +3662,9 @@ export class BookingService {
             throw new BadRequestError('Cannot cancel booking in current status');
         }
 
-        // Restriction: If service partner accepted the job, do not allow customer to cancel
+        // Restriction: If service partner accepted, started, or paused the job with work done, do not allow customer self-cancel
         if (role === 'CUSTOMER') {
-            const restrictedStatuses = ['PARTNER_ACCEPTED', 'PARTNER_ARRIVED', 'IN_PROGRESS'];
+            const restrictedStatuses = ['PARTNER_ACCEPTED', 'PARTNER_ARRIVED', 'IN_PROGRESS', 'PAUSED'];
             if (restrictedStatuses.includes(booking.status)) {
                 console.log('Cannot cancel the booking once it has been accepted by a partner. Please contact support for assistance.');
                 throw new BadRequestError('Cannot cancel the booking once it has been accepted by a partner. Please contact support for assistance.');
@@ -3156,7 +3806,7 @@ export class BookingService {
             return updatedBooking;
         }
 
-        // Calculate refund amount based on actual completed payments (supports both COMPLETED and PARTIAL advance-paid bookings)
+        // Calculate refund amount excluding any already-worked & settled hold milestones
         const completedPayments = await prisma.payment.findMany({
             where: {
                 booking_id: bookingId,
@@ -3168,19 +3818,26 @@ export class BookingService {
             const baseAmt = (gResp && typeof gResp.base_amount === 'number') ? gResp.base_amount : p.amount;
             return sum + Number(baseAmt || 0);
         }, 0);
+        const settledMilestonePaid = (typeof (prisma as any).bookingPauseMilestone?.findMany === 'function')
+            ? await (prisma as any).bookingPauseMilestone
+                .findMany({ where: { booking_id: bookingId, payment_status: 'COMPLETED' }, select: { paid_amount: true } })
+                .then((rows: any[]) => (rows || []).reduce((s: number, r: any) => s + Number(r.paid_amount || 0), 0))
+                .catch(() => 0)
+            : 0;
+        const refundablePool = Math.max(0, totalBasePaid - settledMilestonePaid);
 
         let refundAmount = 0;
-        if (totalBasePaid > 0 && (booking.payment_status === 'COMPLETED' || booking.payment_status === 'PARTIAL')) {
+        if (refundablePool > 0 && (booking.payment_status === 'COMPLETED' || booking.payment_status === 'PARTIAL')) {
             if (['PENDING', 'SEARCHING_PARTNER', 'PARTNER_NOT_FOUND'].includes(booking.status)) {
-                refundAmount = totalBasePaid;
+                refundAmount = refundablePool;
             } else {
                 const serviceStartRef = (booking as any).scheduled_date_time || booking.scheduled_date;
                 const hoursUntilService = (new Date(serviceStartRef).getTime() - Date.now()) / (1000 * 60 * 60);
 
                 if (hoursUntilService > 24) {
-                    refundAmount = totalBasePaid * 0.9; // 90% refund
+                    refundAmount = refundablePool * 0.9; // 90% refund of unworked paid pool
                 } else if (hoursUntilService > 2) {
-                    refundAmount = totalBasePaid * 0.5; // 50% refund
+                    refundAmount = refundablePool * 0.5; // 50% refund of unworked paid pool
                 }
             }
             refundAmount = parseFloat(refundAmount.toFixed(2));
