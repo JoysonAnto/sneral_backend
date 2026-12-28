@@ -809,12 +809,18 @@ export class PaymentService {
         };
     }
 
-    async processRefund(bookingId: string, amount: number, _reason: string, _adminId: string) {
+    async processRefund(bookingId: string, amount: number, reason: string, _actorId: string) {
+        const roundedAmount = parseFloat(Number(amount).toFixed(2));
+        if (!Number.isFinite(roundedAmount) || roundedAmount <= 0) {
+            throw new BadRequestError('Refund amount must be greater than zero');
+        }
+
         const booking = await prisma.booking.findUnique({
             where: { id: bookingId },
             include: {
                 payments: {
                     where: { payment_status: 'COMPLETED' },
+                    orderBy: [{ paid_at: 'desc' }, { created_at: 'desc' }],
                 },
                 customer: true,
             },
@@ -824,53 +830,205 @@ export class PaymentService {
             throw new BadRequestError('Booking not found');
         }
 
-        const totalPaid = booking.payments.reduce((sum, p) => sum + p.amount, 0);
+        const positivePayments = (booking.payments || []).filter((p) => Number(p.amount) > 0);
+        const totalPaid = positivePayments.reduce((sum, p) => sum + Number(p.amount || 0), 0);
 
-        if (amount > totalPaid) {
+        if (roundedAmount > totalPaid + 0.01) {
             throw new BadRequestError('Refund amount exceeds paid amount');
         }
 
-        // Process refund via wallet
         const { WalletService } = await import('./wallet.service');
         const walletService = new WalletService();
+        const cashfreeService = new CashfreeService();
 
-        // Credit refund to customer wallet
-        await walletService.creditCustomerRefund(
-            booking.customer_id,
-            bookingId,
-            amount,
-            _reason || `Refund for booking #${booking.booking_number}`
-        );
+        let remaining = roundedAmount;
+        const processedMethods: string[] = [];
+        const refundRecords: any[] = [];
 
-        // Create refund payment record
-        const refund = await prisma.payment.create({
-            data: {
-                booking_id: bookingId,
-                user_id: booking.customer_id,
-                amount: -amount, // Negative for refund
-                payment_method: 'WALLET',
-                payment_status: 'COMPLETED',
-                transaction_id: `REFUND_${Date.now()}`,
-            },
-        });
+        for (let i = 0; i < positivePayments.length && remaining > 0.009; i++) {
+            const p = positivePayments[i];
+            const alreadyRefundedOnPayment = Number(p.refund_amount || 0);
+            const refundableOnPayment = Math.max(0, Number(p.amount || 0) - alreadyRefundedOnPayment);
+            if (refundableOnPayment <= 0) continue;
 
-        // Update booking
+            const chunkAmount = parseFloat(Math.min(remaining, refundableOnPayment).toFixed(2));
+            const uniqueRefundId = `REF_${booking.booking_number || bookingId.slice(0, 8)}_${Date.now()}_${i}`;
+            const refundReasonText = reason || `Refund for booking #${booking.booking_number}`;
+
+            if (p.cashfree_order_id) {
+                const cfRes = await cashfreeService.createRefund(
+                    p.cashfree_order_id,
+                    chunkAmount,
+                    uniqueRefundId,
+                    refundReasonText
+                );
+                if (!cfRes.success) {
+                    throw new BadRequestError(
+                        cfRes.message || 'Cashfree refund initiation failed for original payment'
+                    );
+                }
+
+                const newPaymentRefunded = parseFloat((alreadyRefundedOnPayment + chunkAmount).toFixed(2));
+                await prisma.payment.update({
+                    where: { id: p.id },
+                    data: {
+                        refund_amount: newPaymentRefunded,
+                        refunded_at: new Date(),
+                        refund_reason: refundReasonText,
+                        refund_id: cfRes.refundId || uniqueRefundId,
+                        refund_gateway: 'CASHFREE',
+                        payment_status: newPaymentRefunded >= Number(p.amount) - 0.01 ? 'REFUNDED' : 'COMPLETED',
+                    },
+                });
+
+                const ledgerRecord = await prisma.payment.create({
+                    data: {
+                        booking_id: bookingId,
+                        user_id: booking.customer_id,
+                        amount: -chunkAmount,
+                        payment_method: p.payment_method,
+                        payment_status: 'COMPLETED',
+                        transaction_id: cfRes.refundId || uniqueRefundId,
+                        refund_id: cfRes.refundId || uniqueRefundId,
+                        refund_gateway: 'CASHFREE',
+                        refund_reason: refundReasonText,
+                        refunded_at: new Date(),
+                        gateway_response: cfRes.data || undefined,
+                    },
+                });
+
+                processedMethods.push('CASHFREE');
+                refundRecords.push(ledgerRecord);
+            } else if (razorpay && p.razorpay_payment_id) {
+                const rzRefund = await razorpay.payments.refund(p.razorpay_payment_id, {
+                    amount: Math.round(chunkAmount * 100),
+                    notes: { reason: refundReasonText, bookingId },
+                });
+
+                const newPaymentRefunded = parseFloat((alreadyRefundedOnPayment + chunkAmount).toFixed(2));
+                await prisma.payment.update({
+                    where: { id: p.id },
+                    data: {
+                        refund_amount: newPaymentRefunded,
+                        refunded_at: new Date(),
+                        refund_reason: refundReasonText,
+                        refund_id: rzRefund.id,
+                        refund_gateway: 'RAZORPAY',
+                        payment_status: newPaymentRefunded >= Number(p.amount) - 0.01 ? 'REFUNDED' : 'COMPLETED',
+                    },
+                });
+
+                const ledgerRecord = await prisma.payment.create({
+                    data: {
+                        booking_id: bookingId,
+                        user_id: booking.customer_id,
+                        amount: -chunkAmount,
+                        payment_method: p.payment_method,
+                        payment_status: 'COMPLETED',
+                        transaction_id: rzRefund.id || uniqueRefundId,
+                        refund_id: rzRefund.id || uniqueRefundId,
+                        refund_gateway: 'RAZORPAY',
+                        refund_reason: refundReasonText,
+                        refunded_at: new Date(),
+                        gateway_response: rzRefund as any,
+                    },
+                });
+
+                processedMethods.push('RAZORPAY');
+                refundRecords.push(ledgerRecord);
+            } else {
+                // Wallet payment (or non-PG fallback) -> credit back to customer Snearal Wallet immediately
+                await walletService.creditCustomerRefund(
+                    booking.customer_id,
+                    bookingId,
+                    chunkAmount,
+                    refundReasonText
+                );
+
+                const newPaymentRefunded = parseFloat((alreadyRefundedOnPayment + chunkAmount).toFixed(2));
+                await prisma.payment.update({
+                    where: { id: p.id },
+                    data: {
+                        refund_amount: newPaymentRefunded,
+                        refunded_at: new Date(),
+                        refund_reason: refundReasonText,
+                        refund_id: uniqueRefundId,
+                        refund_gateway: 'WALLET',
+                        payment_status: newPaymentRefunded >= Number(p.amount) - 0.01 ? 'REFUNDED' : 'COMPLETED',
+                    },
+                });
+
+                const ledgerRecord = await prisma.payment.create({
+                    data: {
+                        booking_id: bookingId,
+                        user_id: booking.customer_id,
+                        amount: -chunkAmount,
+                        payment_method: 'WALLET',
+                        payment_status: 'COMPLETED',
+                        transaction_id: uniqueRefundId,
+                        refund_id: uniqueRefundId,
+                        refund_gateway: 'WALLET',
+                        refund_reason: refundReasonText,
+                        refunded_at: new Date(),
+                    },
+                });
+
+                processedMethods.push('WALLET');
+                refundRecords.push(ledgerRecord);
+            }
+
+            remaining = parseFloat((remaining - chunkAmount).toFixed(2));
+        }
+
+        const primaryMethod = processedMethods.includes('CASHFREE')
+            ? 'CASHFREE'
+            : processedMethods.includes('RAZORPAY')
+                ? 'RAZORPAY'
+                : 'WALLET';
+
+        // Update booking refund tracking
         await prisma.booking.update({
             where: { id: bookingId },
             data: {
-                refund_amount: { increment: amount } as any,
-                payment_status: 'REFUNDED' as any
+                refund_amount: { increment: roundedAmount } as any,
+                payment_status: 'REFUNDED' as any,
             } as any,
         });
 
-        // TODO: Send notification to customer
+        // Notify customer about refund destination
+        try {
+            const { NotificationService } = await import('./notification.service');
+            const notificationService = new NotificationService();
+            const isPgRefund = primaryMethod === 'CASHFREE' || primaryMethod === 'RAZORPAY';
+            await notificationService.createNotification(
+                booking.customer_id,
+                'BOOKING_REFUNDED',
+                'Advance Refund Initiated',
+                isPgRefund
+                    ? `₹${roundedAmount.toFixed(0)} for booking #${booking.booking_number} has been refunded to your original payment source (${primaryMethod}). It reflects within 3–5 business days.`
+                    : `₹${roundedAmount.toFixed(0)} for booking #${booking.booking_number} has been credited back to your Snearal Wallet immediately.`,
+                {
+                    bookingId,
+                    bookingNumber: booking.booking_number,
+                    refundAmount: roundedAmount,
+                    refundMethod: primaryMethod,
+                }
+            );
+        } catch (notifErr) {
+            // Never fail the refund after financial settlement succeeds
+            console.warn('Failed to send refund notification:', notifErr);
+        }
 
         return {
-            refundId: refund.id,
-            amount,
+            refundId: refundRecords[0]?.id,
+            gatewayRefundId: refundRecords[0]?.refund_id,
+            amount: roundedAmount,
             status: 'COMPLETED',
-            method: 'WALLET',
-            message: 'Refund processed successfully',
+            method: primaryMethod,
+            message:
+                primaryMethod === 'WALLET'
+                    ? 'Refund credited to customer Snearal Wallet'
+                    : `Refund initiated via ${primaryMethod} to original payment source`,
         };
     }
 

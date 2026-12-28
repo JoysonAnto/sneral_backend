@@ -8,6 +8,7 @@ import { fcmService } from './fcm.service';
 import { EmailService } from './email.service';
 import { generateOTP } from '../utils/encryption';
 import { PlatformSettingsService } from './platform-settings.service';
+import { SpatialHexHelper } from '../utils/spatial-hex.helper';
 import {
     buildNormalizedBookingFinancials,
     calculateEarningsSplit,
@@ -656,6 +657,12 @@ export class BookingService {
                             select: {
                                 id: true,
                                 user_id: true,
+                                user: {
+                                    select: {
+                                        full_name: true,
+                                        phone_number: true,
+                                    },
+                                },
                             },
                         },
                     },
@@ -681,7 +688,9 @@ export class BookingService {
 
         // Check permissions
         const isAssignedPartner = (booking as any).assigned_partners?.some(
-            (ap: any) => ap.partner?.user_id === userId && ap.status !== 'CANCELLED'
+            (ap: any) =>
+                ap.partner?.user_id === userId &&
+                !['CANCELLED', 'CANCELLED_BY_PARTNER', 'REASSIGNED'].includes(ap.status)
         );
         const isSelf = booking.customer_id === userId || booking.partner?.user_id === userId || isAssignedPartner;
         const isAdmin = userRole === 'SUPER_ADMIN' || userRole === 'ADMIN';
@@ -739,9 +748,14 @@ export class BookingService {
             b.longitude = null;
         }
 
-        const earningsConfig = await new PlatformSettingsService().getEarningsConfig().catch(() => DEFAULT_EARNINGS_CONFIG);
+        const settingsService = new PlatformSettingsService();
+        const [earningsConfig, partnerCancelBlockDistanceKm] = await Promise.all([
+            settingsService.getEarningsConfig().catch(() => DEFAULT_EARNINGS_CONFIG),
+            settingsService.getPartnerCancelBlockDistanceKm().catch(() => 1.0),
+        ]);
         const financials = buildNormalizedBookingFinancials(b, earningsConfig);
         Object.assign(b, financials);
+        b.partnerCancelBlockDistanceKm = partnerCancelBlockDistanceKm;
 
         b.scheduledDate = b.scheduled_date;
         b.isScheduled = b.is_scheduled;
@@ -2765,6 +2779,8 @@ export class BookingService {
             graceApplied: workedMinutes < 15,
             estimatedPartnerShare: split.partnerNetEarning,
             estimatedPlatformFee: split.platformCommission,
+            partnerShareRate: split.partnerShareRate,
+            commissionRate: earningsConfig.commissionRate,
         };
     }
 
@@ -3620,13 +3636,22 @@ export class BookingService {
         return completedBookingResult;
     }
 
-    async cancelBooking(bookingId: string, userId: string, role: string, reason: string) {
+    async cancelBooking(
+        bookingId: string,
+        userId: string,
+        role: string,
+        reason: string,
+        options?: {
+            isEmergency?: boolean;
+            proofImages?: string[];
+            latitude?: number;
+            longitude?: number;
+        }
+    ) {
         const booking = await prisma.booking.findUnique({
             where: { id: bookingId },
         });
-        console.log(booking)
         if (!booking) {
-            console.log("Booking not found")
             throw new NotFoundError('Booking not found');
         }
 
@@ -3646,6 +3671,10 @@ export class BookingService {
         }) : null;
 
         const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
+        const isPartnerActor =
+            !isAdmin &&
+            booking.customer_id !== userId &&
+            (role === 'SERVICE_PARTNER' || role === 'PARTNER' || Boolean(partner && (booking.partner_id === partner.id || isBookingPartner)));
 
         const canCancel =
             booking.customer_id === userId ||
@@ -3662,53 +3691,161 @@ export class BookingService {
             throw new BadRequestError('Cannot cancel booking in current status');
         }
 
-        // Restriction: If service partner accepted, started, or paused the job with work done, do not allow customer self-cancel
+        // Customer cancellation rule: allowed with 100% advance refund ONLY before any partner accepts
         if (role === 'CUSTOMER') {
-            const restrictedStatuses = ['PARTNER_ACCEPTED', 'PARTNER_ARRIVED', 'IN_PROGRESS', 'PAUSED'];
-            if (restrictedStatuses.includes(booking.status)) {
-                console.log('Cannot cancel the booking once it has been accepted by a partner. Please contact support for assistance.');
-                throw new BadRequestError('Cannot cancel the booking once it has been accepted by a partner. Please contact support for assistance.');
+            const postAcceptanceStatuses = [
+                'PARTNER_ACCEPTED',
+                'PARTNER_ARRIVED',
+                'BEFORE_PHOTOS_UPLOADED',
+                'IN_PROGRESS',
+                'AFTER_PHOTOS_UPLOADED',
+                'PAUSED',
+                'COMPLETED',
+            ];
+            if (booking.partner_accepted_at || postAcceptanceStatuses.includes(booking.status)) {
+                throw new BadRequestError(
+                    'Cannot cancel the booking once it has been accepted by a partner, and the advance payment is non-refundable.'
+                );
             }
         }
 
-        // 🌟 PARTNER EMERGENCY CANCELLATION LOGIC
-        // If a partner cancels, release their slot and trigger automated failover search
-        if (role === 'SERVICE_PARTNER' || (partner && (booking.partner_id === partner.id || isBookingPartner))) {
+        // Partner cancellation rule: mandatory photo proof at ALL distances + configurable geofence block for non-emergency
+        if (isPartnerActor) {
+            if (['IN_PROGRESS', 'PAUSED', 'COMPLETED', 'CANCELLED'].includes(booking.status)) {
+                throw new BadRequestError(
+                    'Cannot cancel an active in-progress or paused job directly. Please use Hold Order or Complete Job.'
+                );
+            }
+
+            const proofImages = Array.isArray(options?.proofImages)
+                ? options!.proofImages
+                      .map((u) => (typeof u === 'string' ? u.trim() : ''))
+                      .filter((u) => u.length >= 5)
+                : [];
+
+            if (proofImages.length === 0) {
+                throw new BadRequestError(
+                    'Please upload at least 1 proof photo before cancelling this booking.'
+                );
+            }
+
+            const blockDistanceKm = await new PlatformSettingsService()
+                .getPartnerCancelBlockDistanceKm()
+                .catch(() => 1.0);
+
+            const partnerLat =
+                typeof options?.latitude === 'number' && Number.isFinite(options.latitude)
+                    ? options.latitude
+                    : partner?.current_latitude ?? null;
+            const partnerLng =
+                typeof options?.longitude === 'number' && Number.isFinite(options.longitude)
+                    ? options.longitude
+                    : partner?.current_longitude ?? null;
+
+            const distanceKm =
+                partnerLat !== null &&
+                partnerLng !== null &&
+                booking.service_latitude !== null &&
+                booking.service_longitude !== null
+                    ? parseFloat(
+                          SpatialHexHelper.haversineDistance(
+                              partnerLat,
+                              partnerLng,
+                              booking.service_latitude,
+                              booking.service_longitude
+                          ).toFixed(3)
+                      )
+                    : null;
+
+            const insideBlockRadius =
+                (blockDistanceKm > 0 && distanceKm !== null && distanceKm <= blockDistanceKm) ||
+                booking.status === 'PARTNER_ARRIVED';
+
+            const isEmergency = Boolean(options?.isEmergency);
+            if (insideBlockRadius && !isEmergency) {
+                throw new BadRequestError(
+                    `You are within ${blockDistanceKm} km of the customer location. Regular cancellation is disabled; only verified emergencies with photo proof are permitted.`
+                );
+            }
+
             const partnerName = partner?.user?.full_name || 'Service Partner';
 
-            // 1. Mark this partner's BookingPartner status as CANCELLED_BY_PARTNER
+            // 1. Record partner cancellation + proof photos + distance on BookingPartner
             if (partner) {
-                await prisma.bookingPartner.updateMany({
+                const updatedRows = await prisma.bookingPartner.updateMany({
                     where: {
                         booking_id: bookingId,
                         partner_id: partner.id,
-                        status: { notIn: ['CANCELLED_BY_PARTNER', 'REASSIGNED'] }
+                        status: { notIn: ['CANCELLED_BY_PARTNER', 'REASSIGNED'] },
                     },
                     data: {
                         status: 'CANCELLED_BY_PARTNER',
                         cancellation_reason: reason,
-                        cancelled_at: new Date()
-                    }
+                        cancelled_at: new Date(),
+                        cancellation_proof_images: proofImages,
+                        is_emergency_cancellation: isEmergency,
+                        cancel_distance_km: distanceKm,
+                    } as any,
+                });
+
+                if (updatedRows.count === 0) {
+                    await prisma.bookingPartner.upsert({
+                        where: {
+                            booking_id_partner_id: {
+                                booking_id: bookingId,
+                                partner_id: partner.id,
+                            },
+                        },
+                        update: {
+                            status: 'CANCELLED_BY_PARTNER',
+                            cancellation_reason: reason,
+                            cancelled_at: new Date(),
+                            cancellation_proof_images: proofImages,
+                            is_emergency_cancellation: isEmergency,
+                            cancel_distance_km: distanceKm,
+                        } as any,
+                        create: {
+                            booking_id: bookingId,
+                            partner_id: partner.id,
+                            is_lead: true,
+                            status: 'CANCELLED_BY_PARTNER',
+                            cancellation_reason: reason,
+                            cancelled_at: new Date(),
+                            cancellation_proof_images: proofImages,
+                            is_emergency_cancellation: isEmergency,
+                            cancel_distance_km: distanceKm,
+                        } as any,
+                    });
+                }
+
+                // Restore cancelling partner's availability so they are not stuck BUSY
+                await prisma.servicePartner.update({
+                    where: { id: partner.id },
+                    data: {
+                        availability_status: 'AVAILABLE',
+                    },
+                }).catch((err) => {
+                    logger.warn(`Could not restore partner ${partner.id} availability after cancel:`, err);
                 });
             }
 
-            // 2. Check remaining active partners for this booking
+            // 2. Check remaining active partners for multi-partner jobs
             const remainingPartners = await prisma.bookingPartner.findMany({
                 where: {
                     booking_id: bookingId,
                     status: { notIn: ['CANCELLED_BY_PARTNER', 'REASSIGNED'] },
-                    ...(partner ? { partner_id: { not: partner.id } } : {})
+                    ...(partner ? { partner_id: { not: partner.id } } : {}),
                 },
                 include: {
-                    partner: { include: { user: true } }
-                }
+                    partner: { include: { user: true } },
+                },
             });
 
             let updatedBooking;
             const requiredCount = booking.required_partners_count || 1;
+            const distNote = distanceKm !== null ? `${distanceKm.toFixed(2)} km away` : 'distance unavailable';
 
             if (remainingPartners.length > 0) {
-                // Multi-partner team job: At least one partner remains active
                 const leadPartner = remainingPartners[0];
                 updatedBooking = await prisma.booking.update({
                     where: { id: bookingId },
@@ -3717,23 +3854,23 @@ export class BookingService {
                         assigned_partners_count: remainingPartners.length,
                         reassignment_count: { increment: 1 },
                         needs_reassignment: true,
-                        reassignment_reason: `Partner ${partnerName} had an emergency: ${reason}`,
+                        reassignment_reason: `Partner ${partnerName} cancelled (${isEmergency ? 'Emergency' : 'Standard'}, ${distNote}): ${reason}`,
                         status_history: {
                             create: {
                                 status: booking.status,
                                 changed_by: userId,
-                                notes: `Partner ${partnerName} cancelled due to emergency: ${reason}. (${remainingPartners.length}/${requiredCount} partners remain). System searching for backup replacement.`,
+                                notes: `Partner ${partnerName} cancelled (${distNote}, ${proofImages.length} proof photo(s)): ${reason}. (${remainingPartners.length}/${requiredCount} partners remain).`,
                             },
                         },
                     },
                     include: {
                         customer: true,
                         items: { include: { service: true } },
-                        assigned_partners: { include: { partner: { include: { user: true } } } }
-                    }
+                        assigned_partners: { include: { partner: { include: { user: true } } } },
+                    },
                 });
             } else {
-                // Single partner or all partners cancelled: Reset to SEARCHING_PARTNER
+                // Single partner or all partners cancelled: Reset cleanly and re-dispatch
                 updatedBooking = await prisma.booking.update({
                     where: { id: bookingId },
                     data: {
@@ -3741,67 +3878,72 @@ export class BookingService {
                         partner_assigned_at: null,
                         partner_accepted_at: null,
                         assigned_partners_count: 0,
+                        retry_count: 0,
+                        current_search_radius: 2.0,
                         reassignment_count: { increment: 1 },
                         needs_reassignment: true,
-                        reassignment_reason: `Partner ${partnerName} cancelled: ${reason}`,
+                        reassignment_reason: `Partner ${partnerName} cancelled (${isEmergency ? 'Emergency' : 'Standard'}, ${distNote}): ${reason}`,
                         status: 'SEARCHING_PARTNER',
                         status_history: {
                             create: {
                                 status: 'SEARCHING_PARTNER',
                                 changed_by: userId,
-                                notes: `Partner ${partnerName} cancelled: ${reason}. System searching for replacement partner.`,
+                                notes: `Partner ${partnerName} cancelled (${distNote}, ${proofImages.length} proof photo(s)): ${reason}. System automatically searching for next available partner.`,
                             },
                         },
                     },
                     include: {
                         customer: true,
                         items: { include: { service: true } },
-                        assigned_partners: { include: { partner: { include: { user: true } } } }
-                    }
+                        assigned_partners: { include: { partner: { include: { user: true } } } },
+                    },
                 });
             }
 
-            // Realtime socket notifications to Customer & Admin
+            // Realtime socket & push notifications to Customer & Admin
             try {
                 const io = getIO();
 
-                // 1. Reassure Customer Room
                 io.of('/customer').to(updatedBooking.customer_id).emit('booking:partner_reassigned', {
                     bookingId: updatedBooking.id,
                     bookingNumber: updatedBooking.booking_number,
-                    reason: 'Your professional encountered an unexpected transit/emergency issue. We are automatically routing a nearby backup verified pro right away.',
+                    reason: 'Your assigned partner had to cancel with verified proof. We are immediately assigning the next nearest available partner.',
                     requiredPartnersCount: requiredCount,
                     assignedPartnersCount: remainingPartners.length,
-                    needsReassignment: true
+                    needsReassignment: true,
                 });
 
-                // 2. Alert Admin Dashboard Room
                 io.of('/admin').emit('admin:emergency_reassignment', {
                     bookingId: updatedBooking.id,
                     bookingNumber: updatedBooking.booking_number,
                     cancelledPartnerName: partnerName,
-                    reason: reason,
+                    reason,
+                    isEmergency,
+                    distanceKm,
+                    proofImages,
                     remainingPartnersCount: remainingPartners.length,
                     requiredPartnersCount: requiredCount,
                     needsReassignment: true,
-                    timestamp: new Date().toISOString()
+                    timestamp: new Date().toISOString(),
                 });
 
                 await this.notificationService.createNotification(
                     updatedBooking.customer_id,
                     'GENERAL',
-                    'Assigning replacement professional',
-                    `Your professional experienced an unforeseen issue. We are actively routing a backup professional to your location now.`,
+                    'Switching to another partner',
+                    `Your previous partner had to cancel (${isEmergency ? 'emergency' : 'unavailable'}). We are automatically connecting your booking to the next available partner right away.`,
                     { bookingId: updatedBooking.id }
                 );
 
                 this.broadcastBookingUpdate(updatedBooking);
             } catch (error) {
-                logger.error('Failed to notify customer/admin of partner emergency cancellation:', error);
+                logger.error('Failed to notify customer/admin of partner cancellation:', error);
             }
 
-            // Re-trigger automated partner matching for the vacant slot
-            this.findAndNotifyPartners(bookingId).catch(err => logger.error(`Re-assignment error after partner cancel for ${bookingId}:`, err));
+            // Switch immediately to next available partner (excluding cancelling partner)
+            this.findAndNotifyPartners(bookingId).catch((err) =>
+                logger.error(`Re-assignment error after partner cancel for ${bookingId}:`, err)
+            );
 
             return updatedBooking;
         }
@@ -3828,7 +3970,8 @@ export class BookingService {
 
         let refundAmount = 0;
         if (refundablePool > 0 && (booking.payment_status === 'COMPLETED' || booking.payment_status === 'PARTIAL')) {
-            if (['PENDING', 'SEARCHING_PARTNER', 'PARTNER_NOT_FOUND'].includes(booking.status)) {
+            if (['PENDING', 'SEARCHING_PARTNER', 'PARTNER_NOT_FOUND', 'PARTNER_ASSIGNED', 'BOOKED'].includes(booking.status) && !booking.partner_accepted_at) {
+                // Full 100% refund of advance/paid pool before partner acceptance
                 refundAmount = refundablePool;
             } else {
                 const serviceStartRef = (booking as any).scheduled_date_time || booking.scheduled_date;

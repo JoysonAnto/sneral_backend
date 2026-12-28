@@ -80,9 +80,20 @@ export class PartnerMatchingService {
         logger.info(`Searching for partners in category: ${serviceItem.service.category.name} (${categoryId})`);
         logger.info(`Booking location: ${bookingLat}, ${bookingLon} [Hex Index: ${bookingHex}]`);
 
+        // Exclude partners who already cancelled this specific booking
+        const excludedBookingPartners = await prisma.bookingPartner.findMany({
+            where: {
+                booking_id: bookingId,
+                status: { in: ['CANCELLED_BY_PARTNER', 'REASSIGNED'] },
+            },
+            select: { partner_id: true },
+        });
+        const excludedPartnerIds = excludedBookingPartners.map((bp) => bp.partner_id);
+
         // Find all available partners whose APPROVED & active categories include the requested booking category
         const candidatePartners = await prisma.servicePartner.findMany({
             where: {
+                ...(excludedPartnerIds.length > 0 ? { id: { notIn: excludedPartnerIds } } : {}),
                 OR: [
                     { approved_categories: { has: categoryId } },
                     { services: { some: { service: { category_id: categoryId }, is_available: true } } },
@@ -204,8 +215,18 @@ export class PartnerMatchingService {
         const bLng = booking.service_longitude;
         const now = Date.now();
 
+        const busyExcluded = await prisma.bookingPartner.findMany({
+            where: {
+                booking_id: bookingId,
+                status: { in: ['CANCELLED_BY_PARTNER', 'REASSIGNED'] },
+            },
+            select: { partner_id: true },
+        });
+        const busyExcludedIds = busyExcluded.map((bp) => bp.partner_id);
+
         const busyCandidates = await prisma.servicePartner.findMany({
             where: {
+                ...(busyExcludedIds.length > 0 ? { id: { notIn: busyExcludedIds } } : {}),
                 OR: [
                     { approved_categories: { has: categoryId } },
                     { services: { some: { service: { category_id: categoryId }, is_available: true } } },

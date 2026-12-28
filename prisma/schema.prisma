@@ -557,8 +557,11 @@ model BookingPartner {
   partner_id          String
   is_lead             Boolean              @default(false)
   status              BookingPartnerStatus @default(ASSIGNED)
-  cancellation_reason String?
-  cancelled_at        DateTime?
+  cancellation_reason       String?
+  cancelled_at              DateTime?
+  cancellation_proof_images String[]             @default([])
+  is_emergency_cancellation Boolean              @default(false)
+  cancel_distance_km        Float?
   assigned_at         DateTime             @default(now())
   accepted_at         DateTime?
   arrived_at          DateTime?
@@ -702,6 +705,8 @@ model Payment {
   refunded_at              DateTime?
   refund_amount            Float?
   refund_reason            String?
+  refund_id                String?
+  refund_gateway           String?
   created_at               DateTime      @default(now())
   updated_at               DateTime      @updatedAt
   razorpay_order_id        String?       @unique

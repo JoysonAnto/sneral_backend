@@ -121,8 +121,30 @@ export const cancelBookingValidator = [
         .notEmpty()
         .withMessage('Cancellation reason is required')
         .trim()
-        .isLength({ min: 10, max: 500 })
-        .withMessage('Reason must be between 10 and 500 characters'),
+        .isLength({ min: 3, max: 500 })
+        .withMessage('Reason must be between 3 and 500 characters'),
+    body('isEmergency')
+        .optional()
+        .isBoolean()
+        .withMessage('isEmergency must be a boolean'),
+    body('proofImages')
+        .optional()
+        .isArray({ max: 10 })
+        .withMessage('proofImages must be an array of up to 10 image URLs'),
+    body('proofImages.*')
+        .optional()
+        .isString()
+        .trim()
+        .isLength({ min: 5, max: 2000 })
+        .withMessage('Each proof image must be a valid URL'),
+    body('latitude')
+        .optional({ nullable: true })
+        .isFloat({ min: -90, max: 90 })
+        .withMessage('latitude must be valid'),
+    body('longitude')
+        .optional({ nullable: true })
+        .isFloat({ min: -180, max: 180 })
+        .withMessage('longitude must be valid'),
 ];
 
 export const rateBookingValidator = [

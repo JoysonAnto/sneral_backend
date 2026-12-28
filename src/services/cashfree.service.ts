@@ -474,6 +474,58 @@ export class CashfreeService {
     }
 
     /**
+     * Initiate a Cashfree Payment Gateway refund back to original payment source.
+     */
+    async createRefund(orderId: string, refundAmount: number, refundId: string, refundNote?: string) {
+        try {
+            const roundedAmount = parseFloat(Number(refundAmount).toFixed(2));
+            if (!orderId || !Number.isFinite(roundedAmount) || roundedAmount <= 0) {
+                return { success: false, message: 'Valid Cashfree orderId and positive refundAmount are required' };
+            }
+
+            const sanitizedRefundId = String(refundId || `REF_${Date.now()}`)
+                .replace(/[^a-zA-Z0-9_-]/g, '_')
+                .slice(0, 40);
+
+            logger.info(`Cashfree: Creating refund ${sanitizedRefundId} for order ${orderId} (${roundedAmount} INR)`);
+
+            const response = await fetch(`${this.pgBaseUrl}/orders/${encodeURIComponent(orderId)}/refunds`, {
+                method: 'POST',
+                headers: this.getPGHeaders(),
+                body: JSON.stringify({
+                    refund_amount: roundedAmount,
+                    refund_id: sanitizedRefundId,
+                    refund_note: (refundNote || 'Snearal advance payment refund').slice(0, 250),
+                }),
+            });
+
+            const data = await response.json() as any;
+
+            if (response.ok) {
+                return {
+                    success: true,
+                    data,
+                    refundId: data.refund_id || sanitizedRefundId,
+                    cfRefundId: data.cf_refund_id ? String(data.cf_refund_id) : undefined,
+                    status: data.refund_status || 'PENDING',
+                    message: 'Cashfree refund initiated successfully',
+                };
+            }
+
+            logger.error('Cashfree Refund Failed:', data);
+            return {
+                success: false,
+                data,
+                message: data.message || 'Failed to initiate Cashfree refund',
+                error: data,
+            };
+        } catch (error: any) {
+            logger.error('Cashfree Refund Error:', error);
+            return { success: false, message: error.message };
+        }
+    }
+
+    /**
      * Verify Cashfree Payment Gateway webhook signature (`timestamp + rawBody` HMAC-SHA256 base64).
      */
     verifyPGWebhookSignature(rawBody: string, timestamp: string, signature: string): boolean {

@@ -180,6 +180,7 @@ export class AdminController {
                 platform_fee_wallet,
                 wallet_promo_max_usage_percent,
                 wallet_customer_kyc_required,
+                partner_cancel_block_distance_km,
             } = req.body;
 
             const updates: { key: string; value: string; description?: string }[] = [];
@@ -324,6 +325,19 @@ export class AdminController {
                     key: 'wallet_customer_kyc_required',
                     value: String(wallet_customer_kyc_required === true || wallet_customer_kyc_required === 'true'),
                     description: 'Require RBI KYC verification before customer wallet top-up and withdrawal',
+                });
+            }
+
+            if (partner_cancel_block_distance_km !== undefined) {
+                const km = parseFloat(partner_cancel_block_distance_km);
+                if (isNaN(km) || km < 0 || km > 50) {
+                    res.status(400).json({ success: false, message: 'partner_cancel_block_distance_km must be between 0 and 50 km' });
+                    return;
+                }
+                updates.push({
+                    key: 'partner_cancel_block_distance_km',
+                    value: km.toString(),
+                    description: `Partner non-emergency cancellation block distance (${km} km)`,
                 });
             }
 

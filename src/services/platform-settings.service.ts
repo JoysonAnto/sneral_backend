@@ -23,6 +23,7 @@ export const SETTINGS_KEYS = {
     WALLET_PROMO_MAX_USAGE_PERCENT: 'wallet_promo_max_usage_percent', // e.g. "20" = max 20% of booking payable via promo/referral balance
     WALLET_CUSTOMER_KYC_REQUIRED: 'wallet_customer_kyc_required',     // "true" | "false" (RBI KYC gate for customer add/withdraw)
     BOOKING_ADVANCE_PERCENT: 'booking_advance_percent',               // e.g. "30" = 30% upfront advance part-payment
+    PARTNER_CANCEL_BLOCK_DISTANCE_KM: 'partner_cancel_block_distance_km', // e.g. "1" = block non-emergency cancel inside 1 km
 } as const;
 
 const DEFAULTS: Record<string, string> = {
@@ -44,6 +45,7 @@ const DEFAULTS: Record<string, string> = {
     [SETTINGS_KEYS.WALLET_PROMO_MAX_USAGE_PERCENT]: '20',
     [SETTINGS_KEYS.WALLET_CUSTOMER_KYC_REQUIRED]: 'true',
     [SETTINGS_KEYS.BOOKING_ADVANCE_PERCENT]: '30',
+    [SETTINGS_KEYS.PARTNER_CANCEL_BLOCK_DISTANCE_KM]: '1',
 };
 
 export class PlatformSettingsService {
@@ -74,6 +76,15 @@ export class PlatformSettingsService {
         const row = await prisma.platformSettings.findUnique({ where: { key } });
         const val = row ? row.value : DEFAULTS[key] ?? 'true';
         return val === 'true';
+    }
+
+    /**
+     * Get configured partner cancellation geofence distance (in km, default 1 km)
+     */
+    async getPartnerCancelBlockDistanceKm(): Promise<number> {
+        const val = await this.getNumeric(SETTINGS_KEYS.PARTNER_CANCEL_BLOCK_DISTANCE_KM);
+        if (!Number.isFinite(val) || val < 0) return 1.0;
+        return Math.min(50, val);
     }
 
     /**

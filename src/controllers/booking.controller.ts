@@ -226,11 +226,18 @@ export class BookingController {
 
     cancel = async (req: Request, res: Response, next: NextFunction) => {
         try {
+            const { reason, isEmergency, proofImages, latitude, longitude } = req.body || {};
             const booking = await this.bookingService.cancelBooking(
                 req.params.id,
                 req.user!.userId,
                 req.user!.role,
-                req.body.reason
+                reason,
+                {
+                    isEmergency: isEmergency === true || isEmergency === 'true',
+                    proofImages: Array.isArray(proofImages) ? proofImages : undefined,
+                    latitude: typeof latitude === 'number' ? latitude : (latitude !== undefined ? Number(latitude) : undefined),
+                    longitude: typeof longitude === 'number' ? longitude : (longitude !== undefined ? Number(longitude) : undefined),
+                }
             );
             res.json(successResponse(booking, 'Booking cancelled successfully'));
         } catch (error) {
