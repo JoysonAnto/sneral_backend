@@ -81,9 +81,11 @@ export class KYCService {
         const partner_field = partnerType === 'SERVICE_PARTNER' ? 'service_partner_id' : 'business_partner_id';
 
         const addDoc = (type: string, filename: string) => {
-            const docUrl = filename.startsWith('http://') || filename.startsWith('https://') || filename.startsWith('/uploads/')
-                ? filename
-                : `/uploads/kyc/${filename}`;
+            if (typeof filename !== 'string' || !filename.trim()) return;
+            const trimmed = filename.trim();
+            const docUrl = trimmed.startsWith('http://') || trimmed.startsWith('https://') || trimmed.startsWith('/uploads/')
+                ? trimmed
+                : `/uploads/kyc/${trimmed}`;
             kycDocs.push({
                 [partner_field]: partnerId,
                 document_type: type,
@@ -103,16 +105,17 @@ export class KYCService {
         // Optional work-category certifications (keeps Aadhaar/PAN/Bank verified and untouched)
         const categoryCertDocs: any[] = [];
         const pushCategoryCert = (rawUrl: string, categoryId?: string, label?: string) => {
-            if (!rawUrl) return;
-            const docUrl = rawUrl.startsWith('http://') || rawUrl.startsWith('https://') || rawUrl.startsWith('/uploads/')
-                ? rawUrl
-                : `/uploads/kyc/${rawUrl}`;
+            if (typeof rawUrl !== 'string' || !rawUrl.trim()) return;
+            const trimmed = rawUrl.trim();
+            const docUrl = trimmed.startsWith('http://') || trimmed.startsWith('https://') || trimmed.startsWith('/uploads/')
+                ? trimmed
+                : `/uploads/kyc/${trimmed}`;
             categoryCertDocs.push({
                 [partner_field]: partnerId,
-                category_id: categoryId || null,
+                category_id: categoryId && typeof categoryId === 'string' && categoryId.trim() ? categoryId.trim() : null,
                 document_type: 'CATEGORY_CERTIFICATE',
                 document_url: docUrl,
-                remarks: label || null,
+                remarks: typeof label === 'string' && label.trim() ? label.trim() : null,
                 status: 'PENDING_VERIFICATION',
             });
         };

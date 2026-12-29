@@ -56,6 +56,8 @@ export const kycFields = kycUpload.fields([
     { name: 'pan_card', maxCount: 1 },
     { name: 'bank_passbook', maxCount: 1 },
     { name: 'bank_proof', maxCount: 1 },
+    { name: 'categoryCertificate', maxCount: 1 },
+    { name: 'category_certificate', maxCount: 1 },
 ]);
 
 // Service photos storage

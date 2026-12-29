@@ -1219,7 +1219,7 @@ export class PartnerService {
         });
         if (!doc) throw new NotFoundError('Document not found');
 
-        const kycStatus = status === 'VERIFIED' ? 'VERIFIED' : 'REJECTED';
+        const kycStatus = (status === 'VERIFIED' || (status as string) === 'APPROVED') ? 'APPROVED' : 'REJECTED';
 
         return await prisma.kycDocument.update({
             where: { id: documentId },
@@ -2367,6 +2367,10 @@ export class PartnerService {
         const cleanPhone = (data.customerPhone || '').replace(/\D/g, '').slice(-10);
         if (!cleanPhone || cleanPhone.length !== 10) {
             throw new BadRequestError('Valid 10-digit customer mobile number is required');
+        }
+
+        if (!data.serviceId || typeof data.serviceId !== 'string' || !data.serviceId.trim()) {
+            throw new BadRequestError('Valid serviceId is required');
         }
 
         // 1. Find or auto-register customer

@@ -770,6 +770,19 @@ export class BookingService {
             : this.resolveBookingHourlyRate(b);
         b.workHours = financials.totalHours;
 
+        if (b.status === 'IN_PROGRESS' && b.started_at) {
+            const liveOvertime = this.computeDurationAndOvertime(b);
+            b.accruedOvertimeMinutes = liveOvertime.overtimeMinutes;
+            b.accruedOvertimeCharge = liveOvertime.overtimeCharge;
+            b.overtimePerMinuteRate = liveOvertime.perMinuteRate;
+            b.overtime_charge = liveOvertime.overtimeCharge;
+            b.overtimeCharge = liveOvertime.overtimeCharge;
+        } else {
+            b.accruedOvertimeMinutes = 0;
+            b.accruedOvertimeCharge = round2(Number(b.overtime_charge || 0));
+            b.overtimePerMinuteRate = round2(Number(b.hourlyRate || 0) / 60);
+        }
+
         const acceptedTimestamp = b.partner_accepted_at || b.partner_assigned_at || null;
         b.partnerAcceptedAt = acceptedTimestamp;
         b.arrivalPromiseMinutes = 30;
@@ -2407,15 +2420,50 @@ export class BookingService {
             include: {
                 customer: true,
                 partner: { include: { user: true } },
-            },
-        });
+                items: { include: { service: true, package: true } },
+                pause_milestones: true,
+            } as any,
+        }) as any;
 
         if (!existing) {
             throw new NotFoundError('Booking not found');
         }
 
+        // Reconcile pro-rata natural overtime BEFORE OTP payment verification
+        let overtimeUpdateData: Record<string, any> = {};
+        if (existing.status === 'IN_PROGRESS' && existing.started_at) {
+            const ot = this.computeDurationAndOvertime(existing);
+            const alreadyStamped = Number(existing.overtime_charge || 0);
+            const incrementalOvertime = round2(Math.max(0, ot.overtimeCharge - alreadyStamped));
+            if (incrementalOvertime > 0) {
+                const newTotal = round2(Number(existing.total_amount || 0) + incrementalOvertime);
+                const newRemaining = round2(Number(existing.remaining_amount || 0) + incrementalOvertime);
+                overtimeUpdateData = {
+                    actual_duration: ot.actualDurationMinutes,
+                    overtime_charge: ot.overtimeCharge,
+                    total_amount: newTotal,
+                    remaining_amount: newRemaining,
+                    ...(existing.payment_status === 'COMPLETED' && newRemaining > 0.5
+                        ? { payment_status: 'PARTIAL' }
+                        : {}),
+                };
+            }
+        }
+
         if (existing.completion_otp && !regenerate) {
-            this.broadcastBookingUpdate(existing);
+            if (Object.keys(overtimeUpdateData).length > 0) {
+                const refreshed = await prisma.booking.update({
+                    where: { id: bookingId },
+                    data: overtimeUpdateData as any,
+                    include: {
+                        customer: true,
+                        partner: { include: { user: true } },
+                    },
+                });
+                this.broadcastBookingUpdate(refreshed);
+            } else {
+                this.broadcastBookingUpdate(existing);
+            }
             return existing.completion_otp;
         }
 
@@ -2423,7 +2471,10 @@ export class BookingService {
 
         const booking = await prisma.booking.update({
             where: { id: bookingId },
-            data: { completion_otp: otp },
+            data: {
+                completion_otp: otp,
+                ...overtimeUpdateData,
+            } as any,
             include: {
                 customer: true,
                 partner: { include: { user: true } },
@@ -2519,19 +2570,28 @@ export class BookingService {
         const activeWorkingMs = Math.max(0, completedAt.getTime() - new Date(startedAt).getTime() - pausedMs);
         const actualDurationMinutes = Math.max(1, Math.ceil(activeWorkingMs / (1000 * 60)));
 
-        const estimatedDuration = (booking as any).estimated_duration || 0;
+        const estimatedDuration = Number((booking as any).estimated_duration || 0);
         const existingOvertime = Number((booking as any).overtime_charge || 0);
+        const hourlyRate = this.resolveBookingHourlyRate(booking);
+        const perMinuteRate = hourlyRate / 60;
+        let overtimeMinutes = 0;
         let overtimeCharge = existingOvertime;
 
-        if (existingOvertime === 0 && estimatedDuration > 0 && actualDurationMinutes > estimatedDuration + 15) {
-            const overtimeMinutes = actualDurationMinutes - (estimatedDuration + 15);
-            const serviceItem = (booking as any).items?.[0];
-            const serviceBasePrice = serviceItem?.service?.base_price || 0;
-            const chargePer15Min = serviceBasePrice * 0.1;
-            overtimeCharge = round2(Math.ceil(overtimeMinutes / 15) * chargePer15Min);
+        if (estimatedDuration > 0 && actualDurationMinutes > estimatedDuration + 15) {
+            overtimeMinutes = actualDurationMinutes - (estimatedDuration + 15);
+            if (existingOvertime === 0) {
+                // Pro-rata charge calculated from the booking's 1-hour price (hourlyRate / 60 per minute)
+                overtimeCharge = round2(overtimeMinutes * perMinuteRate);
+            }
         }
 
-        return { actualDurationMinutes, overtimeCharge };
+        return {
+            actualDurationMinutes,
+            overtimeMinutes,
+            overtimeCharge,
+            hourlyRate: round2(hourlyRate),
+            perMinuteRate: round2(perMinuteRate),
+        };
     }
 
     /**
@@ -2569,6 +2629,30 @@ export class BookingService {
             throw new BadRequestError('Invalid OTP. Please ask the customer for the correct code.');
         }
 
+        // Reconcile any newly accrued pro-rata natural overtime BEFORE checking digital payment settlement
+        let expectedTotal = Number((booking as any).total_amount || 0);
+        let effectivePaymentStatus = booking.payment_status;
+        if (booking.started_at) {
+            const ot = this.computeDurationAndOvertime(booking);
+            const alreadyStamped = Number((booking as any).overtime_charge || 0);
+            const incrementalOvertime = round2(Math.max(0, ot.overtimeCharge - alreadyStamped));
+            if (incrementalOvertime > 0) {
+                expectedTotal = round2(expectedTotal + incrementalOvertime);
+                const newRem = round2(Number((booking as any).remaining_amount || 0) + incrementalOvertime);
+                effectivePaymentStatus = newRem > 0.5 ? 'PARTIAL' : booking.payment_status;
+                await prisma.booking.update({
+                    where: { id: bookingId },
+                    data: {
+                        actual_duration: ot.actualDurationMinutes,
+                        overtime_charge: ot.overtimeCharge,
+                        total_amount: expectedTotal,
+                        remaining_amount: newRem,
+                        payment_status: effectivePaymentStatus as any,
+                    } as any,
+                });
+            }
+        }
+
         // Check online/wallet settlement strictly (100% Customer App digital payment; zero Cash collection)
         const completedPayments = await prisma.payment.findMany({
             where: {
@@ -2581,17 +2665,16 @@ export class BookingService {
             const baseAmt = (gResp && typeof gResp.base_amount === 'number') ? gResp.base_amount : p.amount;
             return sum + baseAmt;
         }, 0);
-        const expectedTotal = Number((booking as any).total_amount || 0);
         const unpaidBalance = round2(Math.max(0, expectedTotal - totalBasePaid));
         const isSettledByAmount = unpaidBalance <= 0.5;
 
-        if (booking.payment_status !== 'COMPLETED' && !isSettledByAmount) {
+        if (effectivePaymentStatus !== 'COMPLETED' && !isSettledByAmount) {
             throw new BadRequestError(
                 `Online payment is pending (₹${unpaidBalance.toFixed(0)} due in the Customer App). Please ask the customer to complete payment before verifying OTP.`
             );
         }
 
-        if (booking.payment_status !== 'COMPLETED' && isSettledByAmount) {
+        if (effectivePaymentStatus !== 'COMPLETED' && isSettledByAmount) {
             await prisma.booking.update({
                 where: { id: bookingId },
                 data: {
