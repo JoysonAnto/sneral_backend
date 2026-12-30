@@ -675,6 +675,121 @@ export class BookingController {
         }
     };
 
+    getInvoicePdfLink = async (req: Request, res: Response, next: NextFunction) => {
+        try {
+            const bookingId = req.params.id;
+            const invoice = await this.bookingService.getBookingInvoice(
+                bookingId,
+                req.user!.userId,
+                req.user!.role
+            );
+            const ttlSeconds = 24 * 60 * 60;
+            const token = this.bookingService.createInvoicePdfToken(bookingId, ttlSeconds);
+            const baseUrl = (
+                process.env.BACKEND_PUBLIC_URL ||
+                process.env.API_PUBLIC_URL ||
+                `${req.protocol}://${req.get('host')}`
+            ).replace(/\/+$/, '');
+            const filename = `SNEARAL-Invoice-${invoice.bookingNumber || invoice.invoiceNumber}.pdf`;
+            const pdfUrl = `${baseUrl}/api/v1/bookings/${encodeURIComponent(bookingId)}/invoice/pdf?token=${encodeURIComponent(token)}`;
+
+            res.json(successResponse({
+                pdfUrl,
+                filename,
+                invoiceNumber: invoice.invoiceNumber,
+                bookingNumber: invoice.bookingNumber,
+                expiresInSeconds: ttlSeconds,
+            }, 'Signed PDF invoice link generated successfully'));
+        } catch (error) {
+            next(error);
+        }
+    };
+
+    downloadInvoicePDF = async (req: Request, res: Response, next: NextFunction) => {
+        try {
+            const bookingId = req.params.id;
+            const queryToken = typeof req.query.token === 'string' ? req.query.token : '';
+            const isSignedTokenValid = this.bookingService.verifyInvoicePdfToken(bookingId, queryToken);
+
+            let requesterId = req.user?.userId || '';
+            let requesterRole = req.user?.role || '';
+
+            if (!isSignedTokenValid) {
+                const authHeader = req.headers.authorization;
+                const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+                if (!bearer) {
+                    res.status(401).json({ success: false, message: 'Valid authentication or signed PDF token is required' });
+                    return;
+                }
+                const { verifyAccessToken } = await import('../utils/jwt.helper');
+                const decoded = verifyAccessToken(bearer);
+                requesterId = decoded.userId;
+                requesterRole = decoded.role;
+            } else {
+                // Signed link grants read-only access strictly to this single booking's PDF invoice
+                requesterRole = 'ADMIN';
+            }
+
+            const invoice = await this.bookingService.getBookingInvoice(bookingId, requesterId, requesterRole);
+            const { pdfGeneratorService } = await import('../services/pdf-generator.service');
+            const pdfBuffer = await pdfGeneratorService.generateBookingInvoicePDF(invoice);
+            const filename = `SNEARAL-Invoice-${invoice.bookingNumber || invoice.invoiceNumber}.pdf`;
+
+            res.setHeader('Content-Type', 'application/pdf');
+            res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+            res.setHeader('Content-Length', String(pdfBuffer.length));
+            res.setHeader('Cache-Control', 'private, max-age=300');
+            res.status(200).send(pdfBuffer);
+        } catch (error) {
+            next(error);
+        }
+    };
+
+    emailInvoicePDF = async (req: Request, res: Response, next: NextFunction) => {
+        try {
+            const bookingId = req.params.id;
+            const invoice = await this.bookingService.getBookingInvoice(
+                bookingId,
+                req.user!.userId,
+                req.user!.role
+            );
+            const targetEmail = (typeof req.body?.email === 'string' && req.body.email.trim())
+                ? req.body.email.trim()
+                : invoice.customer?.email;
+
+            if (!targetEmail) {
+                res.status(400).json({ success: false, message: 'Please provide a valid email address' });
+                return;
+            }
+
+            const { pdfGeneratorService } = await import('../services/pdf-generator.service');
+            const { EmailService } = await import('../services/email.service');
+            const pdfBuffer = await pdfGeneratorService.generateBookingInvoicePDF(invoice);
+            const mailResult = await new EmailService().sendBookingInvoicePDFEmail(
+                targetEmail,
+                invoice.customer?.name || 'Customer',
+                invoice.bookingNumber,
+                invoice.invoiceNumber,
+                pdfBuffer
+            );
+
+            if (!mailResult.success) {
+                res.status(502).json({
+                    success: false,
+                    message: mailResult.error || 'Could not deliver PDF invoice email right now',
+                });
+                return;
+            }
+
+            res.json(successResponse(
+                { email: targetEmail, invoiceNumber: invoice.invoiceNumber, provider: mailResult.provider },
+                `PDF invoice sent to ${targetEmail}`
+            ));
+        } catch (error) {
+            next(error);
+        }
+    };
+
     sendVoiceMessage = async (req: Request, res: Response, next: NextFunction) => {
         try {
             const bookingId = req.params.id || req.body.booking_id;

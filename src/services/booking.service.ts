@@ -550,6 +550,12 @@ export class BookingService {
                         partnerNetEarning: expectedSplit.partnerNetEarning,
                         partnerShareRate: expectedSplit.partnerShareRate,
                         platformCommission: expectedSplit.platformCommission,
+                        platformCommissionRate: expectedSplit.platformCommissionRate,
+                        gstOnCommission: expectedSplit.gstOnCommission,
+                        gstBorneBy: expectedSplit.gstBorneBy,
+                        tdsAmount: expectedSplit.tdsAmount,
+                        tdsRate: expectedSplit.tdsRate,
+                        businessPartnerShare: expectedSplit.businessPartnerShare,
                         durationMinutes,
                         durationHours,
                         scheduledDate: booking.scheduled_date,
@@ -2189,19 +2195,83 @@ export class BookingService {
         const earningsConfig = await new PlatformSettingsService().getEarningsConfig().catch(() => DEFAULT_EARNINGS_CONFIG);
         const financials = buildNormalizedBookingFinancials(b, earningsConfig);
         const totalPayable = financials.totalAmount;
-        const totalPaid = (b.payments || []).reduce((sum: number, p: any) => {
+        const completedPayments = (b.payments || []).filter((p: any) => Number(p.amount || 0) > 0);
+        const totalPaid = completedPayments.reduce((sum: number, p: any) => {
             const baseAmt = p.gateway_response && typeof p.gateway_response.base_amount === 'number'
                 ? p.gateway_response.base_amount
                 : p.amount;
             return sum + Number(baseAmt || 0);
         }, 0);
 
+        const customerGstRatePercent = earningsConfig.customerGstEnabled
+            ? round2((earningsConfig.customerGstRate || 0) * 100)
+            : 0;
+        const halfGstRate = round2(customerGstRatePercent / 2);
+        const halfGstAmount = round2(financials.customerGstAmount / 2);
+
+        const companyState = process.env.COMPANY_STATE || 'Karnataka';
+        const company = {
+            name: process.env.COMPANY_LEGAL_NAME || 'Snearal Home Services',
+            gstin: process.env.COMPANY_GSTIN || 'Not Configured / Unregistered',
+            address: process.env.COMPANY_ADDRESS || 'Bengaluru, Karnataka, India',
+            state: companyState,
+            email: process.env.COMPANY_SUPPORT_EMAIL || 'support@snearal.com',
+        };
+
+        const paymentRecords = completedPayments.map((p: any) => {
+            const gResp = p.gateway_response || {};
+            const baseAmt = typeof gResp.base_amount === 'number' ? gResp.base_amount : Number(p.amount || 0);
+            const payType = String(gResp.type || (p.pause_milestone_id ? 'MILESTONE' : 'PAYMENT')).toUpperCase();
+            return {
+                id: p.id,
+                label: `${payType} (${p.payment_method || 'ONLINE'})`,
+                paymentMethod: p.payment_method || 'ONLINE',
+                transactionId: p.transaction_id || p.cashfree_order_id || p.razorpay_payment_id || p.id,
+                paidAt: p.paid_at || p.created_at,
+                createdAt: p.created_at,
+                amount: round2(baseAmt),
+            };
+        });
+
+        const invoiceItems = Array.isArray(b.items) && b.items.length > 0
+            ? b.items.map((it: any) => {
+                const qty = Math.max(1, Number(it.quantity || 1));
+                const amt = round2(Number(it.total_price ?? it.unit_price ?? financials.baseServiceAmount));
+                const rate = round2(amt / qty);
+                return {
+                    name: it.service?.name || 'Home Service',
+                    subtext: it.package?.name || `${financials.bookedHours || 1} hr slot`,
+                    sac: '9987',
+                    qty,
+                    rate,
+                    amount: amt,
+                };
+            })
+            : [{
+                name: b.items?.[0]?.service?.name || 'Home Service',
+                subtext: `${financials.bookedHours || 1} hr slot`,
+                sac: '9987',
+                qty: 1,
+                rate: financials.baseServiceAmount,
+                amount: financials.baseServiceAmount,
+            }];
+
         return {
             invoiceNumber: b.invoice?.invoice_number || `INV-${b.booking_number}`,
             bookingId: b.id,
             bookingNumber: b.booking_number,
             status: b.status,
+            paymentStatus: b.payment_status,
             issuedAt: b.invoice?.issued_at || b.completed_at || new Date(),
+            scheduledDate: b.scheduled_date,
+            scheduledDateLabel: b.scheduled_date
+                ? new Date(b.scheduled_date).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
+                : '—',
+            scheduledTime: b.scheduled_time || '',
+            startedAt: b.started_at || null,
+            completedAt: b.completed_at || null,
+            serviceAddress: b.service_address || '—',
+            placeOfSupply: companyState,
             serviceName: b.items?.[0]?.service?.name || 'Home Service',
             bookedHours: financials.bookedHours,
             extraHours: financials.extraHours,
@@ -2210,6 +2280,18 @@ export class BookingService {
             actualDurationMinutes: financials.actualDurationMinutes,
             actualHoursFormatted: financials.actualHoursFormatted,
             hourlyRate: b.hourly_rate ?? this.resolveBookingHourlyRate(b),
+            company,
+            items: invoiceItems,
+            payments: paymentRecords,
+            gstBreakdown: {
+                customerGstEnabled: earningsConfig.customerGstEnabled,
+                customerGstRatePercent,
+                cgstRate: halfGstRate,
+                cgstAmount: halfGstAmount,
+                sgstRate: halfGstRate,
+                sgstAmount: round2(financials.customerGstAmount - halfGstAmount),
+                totalGstAmount: financials.customerGstAmount,
+            },
             breakdown: {
                 baseServiceAmount: financials.baseServiceAmount,
                 extraHours: financials.extraHours,
@@ -2225,13 +2307,61 @@ export class BookingService {
                 remainingAmount: round2(Math.max(0, totalPayable - totalPaid)),
                 platformCommissionRate: financials.platformCommissionRate,
                 platformCommissionAmount: financials.platformCommissionAmount,
+                gstOnCommission: financials.gstOnCommission,
+                gstBorneBy: financials.gstBorneBy,
+                businessPartnerShare: financials.businessPartnerShare,
                 partnerShareRate: financials.partnerShareRate,
                 tdsAmount: financials.tdsAmount,
+                tdsRate: financials.tdsRate,
                 partnerNetEarning: financials.partnerNetEarning,
+                deductions: financials.deductions,
             },
-            customer: b.customer ? { id: b.customer.id, name: b.customer.full_name } : null,
-            partner: b.partner ? { id: b.partner.id, name: b.partner.user?.full_name } : null,
+            customer: b.customer
+                ? {
+                    id: b.customer.id,
+                    name: b.customer.full_name,
+                    email: b.customer.email,
+                    phone: b.customer.phone_number,
+                }
+                : null,
+            partner: b.partner
+                ? {
+                    id: b.partner.id,
+                    name: b.partner.user?.full_name,
+                    phone: b.partner.user?.phone_number,
+                }
+                : null,
         };
+    }
+
+    /**
+     * Generates a short-lived HMAC-signed token allowing WhatsApp / browser PDF download
+     * without exposing a Bearer JWT.
+     */
+    createInvoicePdfToken(bookingId: string, ttlSeconds: number = 24 * 60 * 60): string {
+        const crypto = require('crypto');
+        const secret = process.env.JWT_SECRET || process.env.SESSION_SECRET || 'snearal-invoice-secret';
+        const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
+        const payload = `${bookingId}.${exp}`;
+        const sig = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
+        return `${exp}.${sig}`;
+    }
+
+    verifyInvoicePdfToken(bookingId: string, token: string): boolean {
+        if (!bookingId || !token || typeof token !== 'string') return false;
+        const parts = token.split('.');
+        if (parts.length !== 2) return false;
+        const [expStr, sig] = parts;
+        const exp = Number(expStr);
+        if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false;
+
+        const crypto = require('crypto');
+        const secret = process.env.JWT_SECRET || process.env.SESSION_SECRET || 'snearal-invoice-secret';
+        const expected = crypto.createHmac('sha256', secret).update(`${bookingId}.${expStr}`).digest('base64url');
+        const sigBuf = Buffer.from(sig, 'utf8');
+        const expBuf = Buffer.from(expected, 'utf8');
+        if (sigBuf.length !== expBuf.length) return false;
+        return crypto.timingSafeEqual(sigBuf, expBuf);
     }
 
     /**
@@ -2288,6 +2418,15 @@ export class BookingService {
             partnerId,
             'Partner arrived at service location'
         );
+
+        // Auto-generate Start OTP on arrival so partner verifies Start OTP before taking before-photos
+        try {
+            const startOtp = await this.generateStartOTP(bookingId, false);
+            (updatedBooking as any).start_otp = startOtp;
+            (updatedBooking as any).startOtp = startOtp;
+        } catch (error) {
+            logger.warn(`Failed to auto-generate start OTP on arrival for ${bookingId}:`, error);
+        }
 
         // Notify customer
         try {

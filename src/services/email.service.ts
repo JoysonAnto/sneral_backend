@@ -96,6 +96,58 @@ export class EmailService {
   }
 
   /**
+   * Send a Booking Invoice email with the actual PDF binary attached (never plain text).
+   */
+  public async sendBookingInvoicePDFEmail(
+    toEmail: string,
+    customerName: string,
+    bookingNumber: string,
+    invoiceNumber: string,
+    pdfBuffer: Buffer
+  ): Promise<EmailSendResult> {
+    const filename = `SNEARAL-Invoice-${bookingNumber || invoiceNumber}.pdf`;
+    const subject = `Snearal Invoice ${invoiceNumber} — Booking #${bookingNumber}`;
+    const bodyHtml = `
+      <div style="font-family:Arial,sans-serif;color:#1F2937;max-width:560px;margin:0 auto;">
+        <div style="background:#310D59;color:#FACC15;padding:18px 24px;border-bottom:3px solid #D4AF37;">
+          <h2 style="margin:0;font-size:20px;">Snearal Invoice</h2>
+        </div>
+        <div style="padding:20px 24px;border:1px solid #E5E7EB;border-top:none;">
+          <p>Hi ${customerName || 'Customer'},</p>
+          <p>Please find attached your official PDF invoice (<strong>${invoiceNumber}</strong>) for Booking <strong>#${bookingNumber}</strong>.</p>
+          <p style="font-size:12px;color:#6B7280;margin-top:18px;">Thank you for choosing Snearal Home Services.</p>
+        </div>
+      </div>
+    `;
+
+    if (this.transporter) {
+      try {
+        const info = await this.transporter.sendMail({
+          from: this.getFromEmail(),
+          to: toEmail,
+          subject,
+          html: bodyHtml,
+          attachments: [
+            {
+              filename,
+              content: pdfBuffer,
+              contentType: 'application/pdf',
+            },
+          ],
+        });
+        logger.info(`Invoice PDF email sent to ${toEmail}. Message ID: ${info.messageId}`);
+        return { success: true, provider: 'smtp', id: info.messageId };
+      } catch (err: any) {
+        logger.error(`Failed sending invoice PDF via SMTP to ${toEmail}: ${err.message}`);
+        return { success: false, provider: 'smtp', error: err.message };
+      }
+    }
+
+    logger.warn(`EmailService: SMTP not configured to send PDF attachment for ${invoiceNumber} to ${toEmail}`);
+    return { success: false, provider: 'simulated', error: 'SMTP is not configured for PDF attachments' };
+  }
+
+  /**
    * Internal helper to send via Elastic Email HTTP API v2
    */
   private async sendViaElasticEmail(to: string, subject: string, bodyHtml: string): Promise<EmailSendResult> {

@@ -91,6 +91,9 @@ export class UserService {
                 createdAt: u.created_at,
                 created_at: u.created_at,
                 bookingsCount: (u as any)._count?.bookings || 0,
+                _count: {
+                    bookings: (u as any)._count?.bookings || 0,
+                },
             })),
             pagination: {
                 page: Number(page),

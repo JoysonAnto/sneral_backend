@@ -22,6 +22,7 @@ jest.mock('../src/services/email.service', () => ({
         sendVerificationEmail: jest.fn().mockResolvedValue(true),
         sendPasswordResetEmail: jest.fn().mockResolvedValue(true),
         sendBookingConfirmation: jest.fn().mockResolvedValue(true),
+        sendBookingInvoicePDFEmail: jest.fn().mockResolvedValue({ success: true }),
     })),
 }));
 

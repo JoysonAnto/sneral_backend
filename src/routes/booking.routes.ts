@@ -22,7 +22,10 @@ const bookingController = new BookingController();
  *   description: Lifecycle management for service orders
  */
 
-// All routes require authentication
+// Public signed-token PDF download (also accepts Bearer JWT directly)
+router.get('/:id/invoice/pdf', bookingController.downloadInvoicePDF);
+
+// All remaining routes require authentication
 router.use(authenticateToken);
 
 /**
@@ -547,6 +550,18 @@ router.get(
     '/:id/invoice',
     authorize('CUSTOMER', 'SERVICE_PARTNER', 'ADMIN', 'SUPER_ADMIN'),
     bookingController.getInvoice
+);
+
+router.get(
+    '/:id/invoice/pdf-link',
+    authorize('CUSTOMER', 'SERVICE_PARTNER', 'ADMIN', 'SUPER_ADMIN'),
+    bookingController.getInvoicePdfLink
+);
+
+router.post(
+    '/:id/invoice/email',
+    authorize('CUSTOMER', 'SERVICE_PARTNER', 'ADMIN', 'SUPER_ADMIN'),
+    bookingController.emailInvoicePDF
 );
 
 router.patch(

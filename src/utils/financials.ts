@@ -244,11 +244,28 @@ export function buildNormalizedBookingFinancials(booking: any, config: EarningsC
         platformCommissionRate: split.platformCommissionRate,
         platformCommissionAmount: split.platformCommission,
         platformFee: split.totalPlatformDeduction,
+        gstOnCommission: split.gstOnCommission,
+        gstBorneBy: split.gstBorneBy,
+        businessPartnerShare: split.businessPartnerShare,
         partnerShareRate: split.partnerShareRate,
         tdsAmount: split.tdsAmount,
         tdsRate: split.tdsRate,
         partnerNetEarning: split.partnerNetEarning,
         partnerEarning: split.partnerNetEarning,
         commissionAmount: split.partnerNetEarning,
+        deductions: [
+            ...(split.platformCommission > 0
+                ? [{ label: `Platform Commission (${round2(split.platformCommissionRate * 100)}%)`, rate: split.platformCommissionRate, amount: split.platformCommission }]
+                : []),
+            ...(split.gstBorneBy === 'PARTNER' && split.gstOnCommission > 0
+                ? [{ label: 'GST on Commission', rate: config.gstRate, amount: split.gstOnCommission }]
+                : []),
+            ...(split.businessPartnerShare > 0
+                ? [{ label: 'Agency Split', amount: split.businessPartnerShare }]
+                : []),
+            ...(split.tdsAmount > 0
+                ? [{ label: `TDS Deduction (${round2(split.tdsRate * 100)}%)`, rate: split.tdsRate, amount: split.tdsAmount }]
+                : []),
+        ],
     };
 }
